@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
   repack-kits:
@@ -15,10 +16,15 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Download the verified test builds and check hashes
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euxo pipefail
           mkdir -p src
-          curl -fL --retry 3 -o src/win.zip "https://github.com/bedipritpal/OpenADS/releases/download/test-10976-tc88/openads-1.09.76-tc88-pritpal-test-x64.zip"
+          # the exact Windows zip he loopback-tested (artifact of the first kit run,
+          # 46163966882; the release asset was rebuilt by a later run and differs)
+          gh run download 46163966882 --repo bedipritpal/OpenADS --name openads-1.09.76-tc88-pritpal-test-x64 --dir src
+          mv src/openads-1.09.76-tc88-pritpal-test-x64.zip src/win.zip
           echo "488eed84ca36674c7d941535f033a2b21c92b6b4771d9407bc73cd46024c1dca  src/win.zip" | sha256sum -c -
           curl -fL --retry 3 -o src/lx.tar.gz "https://github.com/bedipritpal/OpenADS/releases/download/test-10976-tc88/openads-1.09.76-lxfix-test-linux-x64.tar.gz"
           echo "c188bedbea642720ac04c1710ea3f330b834c0e0788fdc2cd2834c97aebf0733  src/lx.tar.gz" | sha256sum -c -

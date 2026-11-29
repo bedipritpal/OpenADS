@@ -1,0 +1,188 @@
+name: Repack 1.09.76 pritpal kits (TEST)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/repack-10976-kits.yml
+
+permissions:
+  contents: write
+
+jobs:
+  repack-kits:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download the verified test builds and check hashes
+        run: |
+          set -euxo pipefail
+          mkdir -p src
+          curl -fL --retry 3 -o src/win.zip "https://github.com/bedipritpal/OpenADS/releases/download/test-10976-tc88/openads-1.09.76-tc88-pritpal-test-x64.zip"
+          echo "488eed84ca36674c7d941535f033a2b21c92b6b4771d9407bc73cd46024c1dca  src/win.zip" | sha256sum -c -
+          curl -fL --retry 3 -o src/lx.tar.gz "https://github.com/bedipritpal/OpenADS/releases/download/test-10976-tc88/openads-1.09.76-lxfix-test-linux-x64.tar.gz"
+          echo "c188bedbea642720ac04c1710ea3f330b834c0e0788fdc2cd2834c97aebf0733  src/lx.tar.gz" | sha256sum -c -
+          mkdir -p src/win src/lx
+          unzip -q src/win.zip -d src/win
+          tar xzf src/lx.tar.gz -C src/lx
+          test -f src/win/openads-1.09.76-tc88-pritpal-test-x64/bin/openads_serverd.exe
+          test -f src/win/openads-1.09.76-tc88-pritpal-test-x64/bin/openads_auth_worker.exe
+          test -f src/lx/openads-1.09.76-lxfix-test-linux-x64/openads_serverd
+          test -f src/lx/openads-1.09.76-lxfix-test-linux-x64/openads_auth_worker
+
+      - name: "Assemble the Windows x64 kit"
+        run: |
+          set -euxo pipefail
+          W=openads-1.09.76-pritpal-windows-x64
+          rm -rf out; mkdir -p "out/$W/bin" "out/$W/install"
+          cp src/win/openads-1.09.76-tc88-pritpal-test-x64/bin/openads_serverd.exe "out/$W/bin/"
+          cp src/win/openads-1.09.76-tc88-pritpal-test-x64/bin/openads_auth_worker.exe "out/$W/bin/"
+
+          cat > "out/$W/README.txt" <<'EOT'
+          OpenADS 1.09.76 Windows x64 server kit (pritpal) - TEST, NOT A RELEASE.
+
+          These are the exact binaries that passed your loopback test on 2026-11-29
+          (version stamp 1.09.76-tc88-test), built from release-1.09.76 source with
+          the mtfix88 toolchain (winlibs GCC 10.2, mingw-w64 8, Harbour 694428e1 +
+          rddads patch). The shipped 1.09.76 Windows pair rejects challenge-auth
+          logins after the first session; this pair does not.
+
+          bin/       openads_serverd.exe + openads_auth_worker.exe (keep together)
+          install/   install.me + swap/rollback scripts for the mtfix88 service boxes
+
+          Client stays on mtfix88. Only the two server files change.
+          Production boxes: test locally first, then swap one box at a time.
+          EOT
+          sed -i 's/^          //' "out/$W/README.txt"
+
+          cat > "out/$W/install/install.me" <<'EOT'
+          OpenADS 1.09.76 Windows x64 server swap (mtfix88 service boxes)
+
+          1. Unzip the kit anywhere, e.g. C:\openads-kits\ so you have
+             C:\openads-kits\openads-1.09.76-pritpal-windows-x64\
+          2. Right-click PowerShell -> Run as administrator, then:
+               cd C:\openads-kits\openads-1.09.76-pritpal-windows-x64\install
+               powershell -ExecutionPolicy Bypass -File .\swap-to-10976.ps1
+             The script finds every Windows service whose binary is
+             openads_serverd.exe, stops it, renames the old pair to
+             openads_serverd.mtfix88.exe / openads_auth_worker.mtfix88.exe,
+             copies the 1.09.76 pair in, and restarts the service.
+             Your INI, .hrb and data are not touched.
+          3. Check the service is Running and connect a Vouch client.
+          4. Rollback: in the same folder run
+               powershell -ExecutionPolicy Bypass -File .\rollback-mtfix88.ps1
+
+          Connected sessions drop while the service restarts (a few seconds).
+          EOT
+          sed -i 's/^          //' "out/$W/install/install.me"
+
+          cat > "out/$W/install/swap-to-10976.ps1" <<'EOT'
+          #requires -RunAsAdministrator
+          $ErrorActionPreference = 'Stop'
+          $kitBin = Join-Path (Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)) 'bin'
+          $services = Get-CimInstance Win32_Service | Where-Object { $_.PathName -match 'openads_serverd' }
+          if (-not $services) { throw 'No Windows service with openads_serverd.exe found. Nothing changed.' }
+          foreach ($s in $services) {
+            if ($s.PathName -match '^"([^"]+)"') { $exe = $Matches[1] } else { $exe = ($s.PathName -split ' ')[0] }
+            $dir = Split-Path -Parent $exe
+            $worker = Join-Path $dir 'openads_auth_worker.exe'
+            Write-Host "Service $($s.Name): $exe"
+            if (-not (Test-Path $worker)) { throw "openads_auth_worker.exe not found next to $exe" }
+            Stop-Service $s.Name -Force
+            Copy-Item $exe (Join-Path $dir 'openads_serverd.mtfix88.exe') -Force
+            Copy-Item $worker (Join-Path $dir 'openads_auth_worker.mtfix88.exe') -Force
+            Copy-Item (Join-Path $kitBin 'openads_serverd.exe') $exe -Force
+            Copy-Item (Join-Path $kitBin 'openads_auth_worker.exe') $worker -Force
+            Start-Service $s.Name
+            Start-Sleep -Seconds 2
+            if ((Get-Service $s.Name).Status -ne 'Running') { throw "Service $($s.Name) failed to start. Run rollback-mtfix88.ps1" }
+            Write-Host '  -> restarted on 1.09.76 (1.09.76-tc88-test)'
+          }
+          Write-Host 'Done. Rollback: powershell -ExecutionPolicy Bypass -File .\rollback-mtfix88.ps1'
+          EOT
+          sed -i 's/^          //' "out/$W/install/swap-to-10976.ps1"
+
+          cat > "out/$W/install/rollback-mtfix88.ps1" <<'EOT'
+          #requires -RunAsAdministrator
+          $ErrorActionPreference = 'Stop'
+          $services = Get-CimInstance Win32_Service | Where-Object { $_.PathName -match 'openads_serverd' }
+          if (-not $services) { throw 'No Windows service with openads_serverd.exe found.' }
+          foreach ($s in $services) {
+            if ($s.PathName -match '^"([^"]+)"') { $exe = $Matches[1] } else { $exe = ($s.PathName -split ' ')[0] }
+            $dir = Split-Path -Parent $exe
+            $worker = Join-Path $dir 'openads_auth_worker.exe'
+            $oldExe = Join-Path $dir 'openads_serverd.mtfix88.exe'
+            $oldWrk = Join-Path $dir 'openads_auth_worker.mtfix88.exe'
+            Write-Host "Service $($s.Name): rolling back to mtfix88"
+            if (-not (Test-Path $oldExe) -or -not (Test-Path $oldWrk)) { throw "Backup pair not found in $dir - cannot roll back automatically." }
+            Stop-Service $s.Name -Force
+            Copy-Item $oldExe $exe -Force
+            Copy-Item $oldWrk $worker -Force
+            Start-Service $s.Name
+            Start-Sleep -Seconds 2
+            if ((Get-Service $s.Name).Status -ne 'Running') { throw "Service $($s.Name) failed to start after rollback - check the service log." }
+            Write-Host '  -> back on mtfix88'
+          }
+          EOT
+          sed -i 's/^          //' "out/$W/install/rollback-mtfix88.ps1"
+
+          (cd "out/$W" && sha256sum bin/openads_serverd.exe bin/openads_auth_worker.exe > SHA256.txt)
+          (cd out && zip -q -r "../$W.zip" "$W")
+          sha256sum "$W.zip" | tee win-kit-sha.txt
+
+      - name: "Assemble the Linux x64 kit"
+        run: |
+          set -euxo pipefail
+          L=openads-1.09.76-pritpal-linux-x64
+          mkdir -p "out/$L/install"
+          cp src/lx/openads-1.09.76-lxfix-test-linux-x64/openads_serverd "out/$L/"
+          cp src/lx/openads-1.09.76-lxfix-test-linux-x64/openads_auth_worker "out/$L/"
+          chmod +x "out/$L/openads_serverd" "out/$L/openads_auth_worker"
+
+          cat > "out/$L/README.txt" <<'EOT'
+          OpenADS 1.09.76 Linux x64 server kit (pritpal) - TEST, NOT A RELEASE.
+
+          These are the exact binaries running on your Mumbai box since 2026-11-29
+          (version stamp 1.09.76-lxfix-test), built from release-1.09.76 source with
+          the same Harbour as the shipped kit (4ec2e154). The shipped 1.09.76 Linux
+          tar is missing openads_auth_worker; this kit has the matched pair.
+
+          openads_serverd + openads_auth_worker : keep them side by side.
+          install/   install.me + the upgrade script used on Mumbai.
+
+          Needs glibc 2.38 or newer. Client stays on mtfix88.
+          Production boxes: test locally first, keep the mtfix88 folder for rollback.
+          EOT
+          sed -i 's/^          //' "out/$L/README.txt"
+
+          cat > "out/$L/install/install.me" <<'EOT'
+          OpenADS 1.09.76 Linux x64 server upgrade
+
+          Mumbai-style box (no systemd, serverd started by hand):
+            sudo bash mumbai-upgrade-10976.sh
+            It finds the running mtfix88 serverd processes, downloads and
+            hash-checks the official kit plus this pair, installs to
+            /openads-server/openads-1.09.76-linux-x64/, restarts with the same
+            arguments, and writes /openads-server/rollback-mtfix88.sh.
+
+          Any other layout: stop the old server, put openads_serverd and
+          openads_auth_worker side by side in the new folder, keep your INI,
+          .hrb and data folder, start with the same arguments as before.
+
+          Rollback: restart the mtfix88 binaries (they are not touched).
+          EOT
+          sed -i 's/^          //' "out/$L/install/install.me"
+
+          (cd "out/$L" && sha256sum openads_serverd openads_auth_worker > SHA256.txt)
+          tar czf "$L.tar.gz" -C out "$L"
+          sha256sum "$L.tar.gz" | tee lx-kit-sha.txt
+
+      - name: Attach both kits to the test release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euxo pipefail
+          W=openads-1.09.76-pritpal-windows-x64
+          L=openads-1.09.76-pritpal-linux-x64
+          gh release upload test-10976-tc88 "$W.zip" "$L.tar.gz" --repo bedipritpal/OpenADS --clobber
+          gh release view test-10976-tc88 --repo bedipritpal/OpenADS --json url,assets

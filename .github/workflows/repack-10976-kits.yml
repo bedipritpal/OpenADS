@@ -178,7 +178,154 @@ jobs:
           Rollback: restart the mtfix88 binaries (they are not touched).
           EOT
           sed -i 's/^          //' "out/$L/install/install.me"
+          cat > "out/$L/install/mumbai-upgrade-10976.sh" <<'MUMBAI_EOT'
+          #!/bin/bash
+          # =============================================================================
+          # OpenADS Mumbai server upgrade: mtfix88 -> 1.09.76 (Linux x64)
+          # For the Mumbai layout: NO systemd - two serverd processes started by hand
+          # as user "ubuntu":
+          #   1) .../openads_serverd --config /openads-server/config/openads.ini
+          #        --http_port 0 --auth_module /openads-server/config/openads_vouch_auth.hrb
+          #   2) .../openads_serverd --config /openads-server/config/openads_tcp.ini
+          #
+          # What this does:
+          #   1. Finds every running serverd from the mtfix88 folder and remembers its
+          #      exact command line.
+          #   2. Downloads the official 1.09.76 Linux x64 kit + the fixed auth pair
+          #      (the shipped 76 Linux kit is missing openads_auth_worker; the fix
+          #      archive supplies the matched serverd + openads_auth_worker pair,
+          #      session-tested against your mtfix88 client lib on CI).
+          #   3. Verifies SHA256 of both downloads; aborts with nothing changed if not.
+          #   4. Installs into /openads-server/openads-1.09.76-linux-x64/ (owned by the
+          #      same user that runs the server today).
+          #   5. Writes /openads-server/rollback-mtfix88.sh (one command back to mtfix88).
+          #   6. Stops the old processes, starts the new serverd with the SAME arguments
+          #      (same configs, same auth module, same ports) as the same user, detached.
+          #   7. Prints the new "listening on" lines.
+          #
+          # The mtfix88 folder and /openads-server/config are NOT modified.
+          # Client side stays exactly as is (mtfix88).
+          # Connected Vouch sessions will drop when the old processes stop - run this
+          # when a few seconds of downtime is OK.
+          #
+          # Run as root:  sudo bash mumbai-upgrade-10976.sh
+          # =============================================================================
+          set -euo pipefail
 
+          KIT_URL="https://github.com/bedipritpal/OpenADS/releases/download/release-1.09.76/openads-1.09.76-linux-x64.tar.gz"
+          KIT_SHA="3dcd73b3771bfa86e276c8aba8683af1b3a87ef47dd655db9c215182a6efbbe9"
+          FIX_URL="https://github.com/bedipritpal/OpenADS/releases/download/test-10976-tc88/openads-1.09.76-lxfix-test-linux-x64.tar.gz"
+          FIX_SHA="c188bedbea642720ac04c1710ea3f330b834c0e0788fdc2cd2834c97aebf0733"
+
+          OLD_DIR="/openads-server/openads-1.09.75-mtfix88-full-test-linux-x64"
+          NEW_DIR="/openads-server/openads-1.09.76-linux-x64"
+          ROLLBACK="/openads-server/rollback-mtfix88.sh"
+          WORK="/tmp/openads-upgrade-$$"
+
+          die() { echo "ERROR: $*" >&2; exit 1; }
+          [ "$(id -u)" = "0" ] || die "Run as root (sudo bash $0)"
+
+          # The 1.09.76 Linux binaries need glibc 2.38+ (Ubuntu 23.04+, Debian 12+).
+          GLIBC_VER=$(ldd --version | head -1 | grep -oE '[0-9]+\.[0-9]+$' || true)
+          GLIBC_MAJ=${GLIBC_VER%%.*}; GLIBC_MIN=${GLIBC_VER##*.}
+          if [ -z "$GLIBC_VER" ] || [ "$GLIBC_MAJ" -lt 2 ] || { [ "$GLIBC_MAJ" = "2" ] && [ "$GLIBC_MIN" -lt 38 ]; }; then
+            die "glibc $GLIBC_VER is too old for the 1.09.76 Linux build (needs 2.38+). Nothing was changed. Tell Instinct and I will build a pair for this box."
+          fi
+          echo "    glibc $GLIBC_VER - OK"
+
+          echo "==> [1/7] Finding the running mtfix88 serverd processes..."
+          CMD_FILE="$WORK/old-commands.txt"
+          mkdir -p "$WORK"
+          : > "$CMD_FILE"
+          while read -r pid args; do
+            case "$args" in
+              "$OLD_DIR/openads_serverd "*) echo "$args" >> "$CMD_FILE" ;;
+            esac
+          done < <(pgrep -af openads_serverd || true)
+          [ -s "$CMD_FILE" ] || die "No running serverd from $OLD_DIR found. Nothing changed."
+          N_OLD=$(wc -l < "$CMD_FILE")
+          echo "    Found $N_OLD instance(s):"
+          cat "$CMD_FILE" | sed 's/^/      /'
+
+          # user that runs the server today (from the first matching process)
+          FIRST_PID=$(pgrep -af openads_serverd | grep -F "$OLD_DIR/openads_serverd" | head -1 | awk '{print $1}')
+          RUN_USER=$(ps -o user= -p "$FIRST_PID" | tr -d ' ')
+          [ -n "$RUN_USER" ] || RUN_USER=ubuntu
+          echo "    Server runs as user: $RUN_USER"
+
+          echo "==> [2/7] Downloading the official 1.09.76 Linux kit..."
+          cd "$WORK"
+          curl -fL -o kit.tar.gz "$KIT_URL"
+          echo "$KIT_SHA  kit.tar.gz" | sha256sum -c - || die "Kit checksum mismatch - download corrupted, aborting (nothing changed)"
+
+          echo "==> [3/7] Downloading the fixed serverd + auth worker pair..."
+          curl -fL -o fix.tar.gz "$FIX_URL"
+          echo "$FIX_SHA  fix.tar.gz" | sha256sum -c - || die "Fix archive checksum mismatch - aborting (nothing changed)"
+
+          echo "==> [4/7] Installing to $NEW_DIR ..."
+          mkdir -p kit-x fix-x
+          tar -xzf kit.tar.gz -C kit-x
+          tar -xzf fix.tar.gz -C fix-x
+          KIT_ROOT=$(find kit-x -mindepth 1 -maxdepth 1 -type d | head -1)
+          [ -n "$KIT_ROOT" ] || die "Unexpected kit layout"
+          rm -rf "$NEW_DIR"
+          mkdir -p "$NEW_DIR"
+          cp -a "$KIT_ROOT"/. "$NEW_DIR"/
+          FIX_BIN=$(find fix-x -name openads_serverd -type f | head -1)
+          FIX_WRK=$(find fix-x -name openads_auth_worker -type f | head -1)
+          [ -n "$FIX_BIN" ] && [ -n "$FIX_WRK" ] || die "Fixed pair not found in fix archive"
+          cp -a "$FIX_BIN" "$FIX_WRK" "$NEW_DIR"/
+          chmod +x "$NEW_DIR"/openads_serverd "$NEW_DIR"/openads_auth_worker
+          chown -R "$RUN_USER":"$RUN_USER" "$NEW_DIR"
+
+          echo "==> [5/7] Writing $ROLLBACK ..."
+          {
+            echo '#!/bin/bash'
+            echo '# Rollback: stop 1.09.76, restart mtfix88 with the original command lines.'
+            echo 'set -e'
+            echo "pkill -f '$NEW_DIR/openads_serverd' || true"
+            echo 'sleep 1'
+            i=0
+            while read -r line; do
+              i=$((i+1))
+              echo "setsid $line >> /openads-server/serverd-old-$i.log 2>&1 < /dev/null &"
+            done < "$CMD_FILE"
+            echo 'sleep 2'
+            echo "pgrep -af '$OLD_DIR/openads_serverd'"
+          } > "$ROLLBACK"
+          chmod +x "$ROLLBACK"
+
+          echo "==> [6/7] Stopping mtfix88 and starting 1.09.76 (clients drop for a few seconds)..."
+          pkill -f "$OLD_DIR/openads_serverd" || true
+          sleep 2
+          pkill -9 -f "$OLD_DIR/openads_serverd" 2>/dev/null || true
+          i=0
+          while read -r line; do
+            i=$((i+1))
+            NEW_ARGS=${line#"$OLD_DIR/openads_serverd"}
+            LOG="/openads-server/serverd-10976-$i.log"
+            echo "    start $i: $NEW_DIR/openads_serverd$NEW_ARGS"
+            runuser -u "$RUN_USER" -- setsid "$NEW_DIR/openads_serverd"$NEW_ARGS >> "$LOG" 2>&1 < /dev/null &
+          done < "$CMD_FILE"
+          sleep 3
+
+          echo "==> [7/7] Verifying..."
+          pgrep -af "$NEW_DIR/openads_serverd" || die "New serverd not running. Roll back with: sudo bash $ROLLBACK"
+          grep -h "listening on" /openads-server/serverd-10976-*.log 2>/dev/null | sed 's/^/    /' || true
+
+          echo ""
+          echo "==============================================================="
+          echo " DONE. Mumbai is now running 1.09.76 from $NEW_DIR"
+          echo " Instances started: $N_OLD (same configs, same ports, user $RUN_USER)"
+          echo " Old kit  : $OLD_DIR (untouched)"
+          echo " Configs  : /openads-server/config (untouched)"
+          echo " Logs     : /openads-server/serverd-10976-*.log"
+          echo ""
+          echo " ROLLBACK to mtfix88:"
+          echo "   sudo bash $ROLLBACK"
+          echo "==============================================================="
+          MUMBAI_EOT
+          chmod +x "out/$L/install/mumbai-upgrade-10976.sh"
           (cd "out/$L" && sha256sum openads_serverd openads_auth_worker > SHA256.txt)
           tar czf "$L.tar.gz" -C out "$L"
           sha256sum "$L.tar.gz" | tee lx-kit-sha.txt

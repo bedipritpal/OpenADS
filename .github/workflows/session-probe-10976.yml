@@ -737,3 +737,122 @@ jobs:
             --prerelease \
             openads-1.09.76-tc88-pritpal-test-x64.zip
           gh release view test-10976-tc88 --repo bedipritpal/OpenADS --json url,assets
+
+  package-linux-kit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f31f051c457ae197709bc44106ca0b1c52aaa7d2
+
+      - name: Install build deps (same as the shipped Linux lane)
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential libncurses-dev libx11-dev
+
+      - name: Build Harbour 4ec2e154 (the shipped Linux kit Harbour)
+        run: |
+          set -euxo pipefail
+          HB="$RUNNER_TEMP/harbour-udf"
+          mkdir -p "$HB"
+          git clone --no-checkout https://github.com/harbour/core.git "$HB/src"
+          git -C "$HB/src" checkout --detach 4ec2e154ed92757418bc30af571ab90240ab3209
+          make -C "$HB/src" -j"$(nproc)" install HB_INSTALL_PREFIX="$HB/install" HB_BUILD_3RDEXT=no
+          HB_INC="$(dirname "$(find "$HB/install" -name hbvm.h | head -1)")"
+          HB_LIBDIR="$(dirname "$(find "$HB/install" -name 'libhbvmmt.a' | head -1)")"
+          HB_CC="$(find "$HB/install" -name harbour -type f -executable | head -1)"
+          test -n "$HB_INC" && test -n "$HB_LIBDIR" && test -n "$HB_CC"
+          echo "HB_INC=$HB_INC" >> "$GITHUB_ENV"
+          echo "HB_LIBDIR=$HB_LIBDIR" >> "$GITHUB_ENV"
+          echo "HB_CC=$HB_CC" >> "$GITHUB_ENV"
+
+      - name: Build the 1.09.76 Linux server pair
+        run: |
+          set -euxo pipefail
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DOPENADS_WITH_TLS=ON \
+            -DOPENADS_WITH_HTTP=ON \
+            -DOPENADS_WITH_HARBOUR_UDF=ON \
+            -DHARBOUR_INCLUDE_DIR="$HB_INC" \
+            -DHARBOUR_LIB_DIR="$HB_LIBDIR" \
+            -DHARBOUR_COMPILER="$HB_CC" \
+            -DOPENADS_VERSION_FORCE=1.09.76-lxfix-test \
+            -DOPENADS_WARNINGS_AS_ERRORS=OFF
+          cmake --build build --target openads_serverd openads_auth_worker -j"$(nproc)"
+          ls -la build/tools/serverd/openads_serverd build/tools/serverd/openads_auth_worker
+
+      - name: Fetch the mtfix88 Linux kit (probe import lib + header)
+        run: |
+          set -euxo pipefail
+          mkdir -p "$RUNNER_TEMP/kits" && cd "$RUNNER_TEMP/kits"
+          curl -fL --retry 3 -o mtfix88.tar.gz "https://github.com/bedipritpal/OpenADS/releases/download/v1.09.75-mtfix88-full-test/openads-1.09.75-mtfix88-full-test-linux-x64.tar.gz"
+          tar xzf mtfix88.tar.gz
+
+      - name: Build the probe client against the mtfix88 Linux client lib
+        run: |
+          set -euxo pipefail
+          T="$RUNNER_TEMP"
+          K="$T/kits/openads-1.09.75-mtfix88-full-test-linux-x64"
+          curl -fL -o "$T/daemon_probe.cpp" "https://raw.githubusercontent.com/bedipritpal/OpenADS/test/10976-session-probe/tests/ci/session-probe/daemon_probe.cpp"
+          g++ -O1 -D_LINUX -I"$K/include" "$T/daemon_probe.cpp" -o "$T/daemon_probe" -L"$K" -lopenace64 -Wl,-rpath,"$K" -ldl -lpthread
+
+      - name: Verify the Linux pair passes the session pattern (console mode)
+        run: |
+          set -euo pipefail
+          T="$RUNNER_TEMP"
+          echo 'wEhSQgIABAAAAFRFU1RfT05MWQAFAU9BRFNfQVVUSF9WMQABAUxFTgAAAlJFUExJQ0FURQAAAgIAAABURVNUX09OTFkAAQAAAAdPQURTX0FVVEhfVjEAhgAAAA0AAyQCAF8CagVoYW5nAAgcByQDABn9JAYAXwJqCm1hbGZvcm1lZAAIHAgkBwB4bgckCQBfAl8Bagp0ZXN0LW9ubHkASAgcJbACAF8DDAF5DxwaJAoAahFPQVVUSAEBAwB1c3ICAHB3AG4HJAwAaghPQVVUSAEAALADAGoCAABcBAwCSG4H' | base64 -d > "$T/test_only.hrb"
+          chmod 600 "$T/test_only.hrb"
+          work="$T/run/lx"; rm -rf "$work"; mkdir -p "$work/data"
+          cp build/tools/serverd/openads_serverd "$work/"
+          cp build/tools/serverd/openads_auth_worker "$work/"
+          cp "$T/daemon_probe" "$work/probe"
+          ( cd "$work" && ./openads_serverd --host 127.0.0.1 --port 16295 --data "$work/data" --auth_user usr:pw --auth_module "$T/test_only.hrb" > server.log 2>&1 & echo $! > srv.pid )
+          started=0
+          for i in $(seq 1 30); do
+            (echo > /dev/tcp/127.0.0.1/16295) 2>/dev/null && { started=1; break; }
+            sleep 1
+          done
+          if [ "$started" = "1" ]; then
+            ( cd "$work" && ./probe "auth://127.0.0.1:16295/$work/data" > probe.log 2>&1 ) || true
+          else
+            echo "SERVER FAILED TO START" > "$work/probe.log"
+          fi
+          kill "$(cat "$work/srv.pid")" 2>/dev/null || true
+          echo "--- server.log:"
+          cat "$work/server.log"
+          echo "--- probe.log:"
+          cat "$work/probe.log"
+          tail -1 "$work/probe.log" | grep -q "ALL PASS"
+          echo "LINUX PAIR VERIFIED: session pattern ALL PASS"
+
+      - name: Package the Linux test pair and attach it to the test release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euxo pipefail
+          K=openads-1.09.76-lxfix-test-linux-x64
+          rm -rf kit-out; mkdir -p "kit-out/$K"
+          cp build/tools/serverd/openads_serverd "kit-out/$K/"
+          cp build/tools/serverd/openads_auth_worker "kit-out/$K/"
+          cat > "kit-out/$K/README.txt" <<'EOT'
+          OpenADS 1.09.76 TEST Linux x64 server pair - NOT A RELEASE.
+          Built from release-1.09.76 source (f31f051c) with Harbour 4ec2e154
+          (the same Harbour as the shipped 1.09.76 Linux kit), version stamp
+          1.09.76-lxfix-test. Reason: the shipped 1.09.76 Linux tar omits
+          openads_auth_worker, and a server started with --auth_module refuses
+          to run without it. This pair passed the A / concurrent B / close A /
+          C challenge-auth session pattern on Linux CI before upload.
+          Use: drop both files into the 1.09.76 Linux kit folder next to
+          libopenace64.so. Keep your ini, data folder and .hrb. Production
+          stays on mtfix88 until you confirm it locally.
+          EOT
+          sed -i 's/^          //' "kit-out/$K/README.txt"
+          chmod +x "kit-out/$K/openads_serverd" "kit-out/$K/openads_auth_worker"
+          (cd kit-out && sha256sum "$K/openads_serverd" "$K/openads_auth_worker" > "$K/SHA256.txt")
+          tar czf "$K.tar.gz" -C kit-out "$K"
+          sha256sum "$K.tar.gz" | tee linux-zip-sha.txt
+          gh release upload test-10976-tc88 "$K.tar.gz" --repo bedipritpal/OpenADS --clobber
+          gh release view test-10976-tc88 --repo bedipritpal/OpenADS --json url,assets

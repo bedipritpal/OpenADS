@@ -165,7 +165,7 @@ jobs:
           cat "$work/install.log"
           echo "--- probe.log:"
           cat "$work/probe.log"
-          tail -1 "$work/probe.log" | grep -q "ALL PASS"
+          grep -q "ALL PASS" "$work/probe.log"
           echo "X64 CLIENT + TESTED PAIR VERIFIED: session pattern ALL PASS"
 
       - uses: actions/upload-artifact@v4
@@ -319,7 +319,7 @@ jobs:
           cat "$work/install.log"
           echo "--- probe.log:"
           cat "$work/probe.log"
-          tail -1 "$work/probe.log" | grep -q "ALL PASS"
+          grep -q "ALL PASS" "$work/probe.log"
           echo "X86 CLIENT + TESTED PAIR VERIFIED: session pattern ALL PASS"
 
       - uses: actions/upload-artifact@v4

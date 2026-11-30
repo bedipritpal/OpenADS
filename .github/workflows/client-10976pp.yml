@@ -124,7 +124,7 @@ jobs:
           mkdir -p "$T/p64/include/openads" "$T/p64/lib"
           cp include/openads/ace.h "$T/p64/include/openads/ace.h"
           cp build-x64/src/libopenace64.dll.a "$T/p64/lib/"
-          g++ -O1 -static-libgcc -static-libstdc++ -D_WIN32_WINNT=0x0600 -I"$T/p64/include" "$T/daemon_probe.cpp" -o "$T/p64/daemon_probe.exe" -L"$T/p64/lib" -lopenace64
+          g++ -O1 -static -static-libgcc -static-libstdc++ -D_WIN32_WINNT=0x0600 -I"$T/p64/include" "$T/daemon_probe.cpp" -o "$T/p64/daemon_probe.exe" -L"$T/p64/lib" -lopenace64
 
       - name: Verify the NEW x64 client against the TESTED server pair (service mode)
         shell: bash
@@ -153,7 +153,7 @@ jobs:
             sleep 1
           done
           if [ "$started" = "1" ]; then
-            ( cd "$work" && ./probe.exe "$url" > probe.log 2>&1 ) || true
+            ( cd "$work" && { ./probe.exe "$url"; echo "probe rc=$?"; } > probe.log 2>&1 ) || true
           else
             echo "SERVER FAILED TO START" > "$work/probe.log"
           fi
@@ -277,7 +277,7 @@ jobs:
           mkdir -p "$T/p32/include/openads" "$T/p32/lib"
           cp include/openads/ace.h "$T/p32/include/openads/ace.h"
           cp build-x86/src/libopenace32.dll.a "$T/p32/lib/"
-          g++ -O1 -static-libgcc -static-libstdc++ -D_WIN32_WINNT=0x0600 -I"$T/p32/include" "$T/daemon_probe.cpp" -o "$T/p32/daemon_probe.exe" -L"$T/p32/lib" -lopenace32
+          g++ -O1 -static -static-libgcc -static-libstdc++ -D_WIN32_WINNT=0x0600 -I"$T/p32/include" "$T/daemon_probe.cpp" -o "$T/p32/daemon_probe.exe" -L"$T/p32/lib" -lopenace32
 
       - name: Verify the NEW x86 client against the TESTED x64 server pair (service mode, WOW64)
         shell: bash
@@ -306,7 +306,7 @@ jobs:
             sleep 1
           done
           if [ "$started" = "1" ]; then
-            ( cd "$work" && ./probe.exe "$url" > probe.log 2>&1 ) || true
+            ( cd "$work" && { ./probe.exe "$url"; echo "probe rc=$?"; } > probe.log 2>&1 ) || true
           else
             echo "SERVER FAILED TO START" > "$work/probe.log"
           fi

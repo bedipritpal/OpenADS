@@ -1,0 +1,224 @@
+name: server-10976-server01
+
+# Repackages the TESTED 1.09.76 Windows server pair from
+# test-10976-pritpal-kits (hash-pinned, never rebuilt) into his fresh-box
+# install layout: one root folder OpenADS-Server with bin / config / data /
+# install, and a one-command install.bat that writes openads.ini (his
+# ##/# fence format), registers the openads_serverd service with --config
+# and --auth_module (no trailing backslashes anywhere - the 1.09.76
+# install_service quoting bug is real, verified in source) and starts it.
+# No code changes; the fork freeze is respected. Publishes a prerelease on
+# the test tag test-10976-server01.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'test/10976-server01'
+
+permissions:
+  contents: write
+
+jobs:
+  repackage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download the tested 1.09.76 Windows kit (hash-pinned)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          curl -sL -o tested.zip https://github.com/bedipritpal/OpenADS/releases/download/test-10976-pritpal-kits/openads-1.09.76-pritpal-windows-x64.zip
+          echo 'dcb0e4b5ef0cee6cb1876f2e744e108a43fb6736804916ef7b79652ae5b30863  tested.zip' | sha256sum -c -
+
+      - name: Verify the server pair hashes and lay out OpenADS-Server
+        shell: bash
+        run: |
+          set -euxo pipefail
+          7z x tested.zip > /dev/null
+          SRC=openads-1.09.76-pritpal-windows-x64
+          test "$(sha256sum "$SRC/bin/openads_serverd.exe" | cut -d' ' -f1)" = 3a26601c677dbbc15f3daa32d11cbf585d3f0518e4dd2372498f77e669084769
+          test "$(sha256sum "$SRC/bin/openads_auth_worker.exe" | cut -d' ' -f1)" = 4f214dc4f65e501f3f5e412fbec4a34ede07414396d7f1051ca97af74f5b4a82
+          mkdir -p out/OpenADS-Server/bin out/OpenADS-Server/config out/OpenADS-Server/data out/OpenADS-Server/install
+          cp "$SRC/bin/openads_serverd.exe" "$SRC/bin/openads_auth_worker.exe" out/OpenADS-Server/bin/
+
+      - name: Write install.bat (one-command install, CRLF)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cat > out/OpenADS-Server/install/install.bat <<'BAT_EOF'
+          @echo off
+          setlocal
+          REM OpenADS 1.09.76 server kit (pritpal) - one-stop install.
+          REM Run from an elevated Administrator command prompt.
+
+          pushd "%~dp0.."
+          set "ROOT=%CD%"
+          popd
+
+          net session >nul 2>&1
+          if errorlevel 1 (
+            echo ERROR: run this from an elevated Administrator prompt.
+            exit /b 1
+          )
+
+          if not exist "%ROOT%\data" mkdir "%ROOT%\data"
+          if not exist "%ROOT%\config" mkdir "%ROOT%\config"
+
+          if not exist "%ROOT%\config\openads.ini" (
+            (
+              echo ##
+              echo # OpenADS server configuration - point data= at the real data folder.
+              echo ##
+              echo host = 0.0.0.0
+              echo port = 6262
+              echo data = %ROOT%\data
+              echo enableFileFunc = 1
+              echo legacy_paths = 1
+              echo max_sessions = 2000
+              echo backlog = 512
+              echo ##
+              echo # Simple logins, user:password, repeatable. Not needed while the
+              echo # Vouch auth module is on the service command line.
+              echo # auth_user = user:password
+            )> "%ROOT%\config\openads.ini"
+            echo Wrote %ROOT%\config\openads.ini
+          ) else (
+            echo Keeping existing %ROOT%\config\openads.ini
+          )
+
+          set "AUTH="
+          if exist "%ROOT%\config\openads_vouch_auth.hrb" (
+            set "AUTH=--auth_module "%ROOT%\config\openads_vouch_auth.hrb""
+            echo Vouch auth module found - service will run challenge auth.
+          ) else (
+            echo NOTE: %ROOT%\config\openads_vouch_auth.hrb not found.
+            echo Registering without it - add auth_user to openads.ini, or copy the .hrb and re-run.
+          )
+
+          "%ROOT%\bin\openads_serverd.exe" --install-service --config "%ROOT%\config\openads.ini" %AUTH%
+          if errorlevel 1 (
+            echo ERROR: service registration failed.
+            echo If the service already exists, run uninstall.bat first, then re-run this.
+            exit /b 1
+          )
+
+          sc start openads_serverd
+          sc query openads_serverd
+          echo.
+          echo Done. Edit %ROOT%\config\openads.ini - data= - then restart:
+          echo   sc stop openads_serverd
+          echo   sc start openads_serverd
+          BAT_EOF
+          sed -i 's/^          //' out/OpenADS-Server/install/install.bat
+          sed -i 's/$/\r/' out/OpenADS-Server/install/install.bat
+          head -20 out/OpenADS-Server/install/install.bat
+
+      - name: Write uninstall.bat (CRLF)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cat > out/OpenADS-Server/install/uninstall.bat <<'BAT_EOF'
+          @echo off
+          REM OpenADS 1.09.76 server kit (pritpal) - stop and remove the service.
+          net session >nul 2>&1
+          if errorlevel 1 (
+            echo ERROR: run this from an elevated Administrator prompt.
+            exit /b 1
+          )
+          sc stop openads_serverd
+          "%~dp0..\bin\openads_serverd.exe" --uninstall-service
+          BAT_EOF
+          sed -i 's/^          //' out/OpenADS-Server/install/uninstall.bat
+          sed -i 's/$/\r/' out/OpenADS-Server/install/uninstall.bat
+
+      - name: Write install.me and README.txt (CRLF)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cat > out/OpenADS-Server/install/install.me <<'ME_EOF'
+          OpenADS 1.09.76 Windows x64 server kit (pritpal) - fresh-box install
+
+          Layout after unzip (the root folder is OpenADS-Server, so unzipping
+          in C:\ gives C:\OpenADS-Server):
+            bin\       openads_serverd.exe + openads_auth_worker.exe (keep together)
+            config\    openads.ini (written on first install) + openads_vouch_auth.hrb
+            data\      default data root (point data= in openads.ini at real data)
+            install\   this file + install.bat + uninstall.bat
+
+          Install (one command):
+            1. Unzip in C:\ so you have C:\OpenADS-Server\
+            2. openads_vouch_auth.hrb goes in C:\OpenADS-Server\config\ (done)
+            3. Right-click Command Prompt -> Run as administrator, then:
+                 C:\OpenADS-Server\install\install.bat
+               It writes config\openads.ini (first run only), registers the
+               openads_serverd service with that config and the Vouch auth
+               module, and starts it.
+            4. Edit C:\OpenADS-Server\config\openads.ini - point data= at the
+               real data folder - then restart:
+                 sc stop openads_serverd
+                 sc start openads_serverd
+
+          Remove the service (elevated):
+            C:\OpenADS-Server\install\uninstall.bat
+
+          Note: never end a path on the service command line with a backslash.
+          1.09.76's --install-service quotes arguments without escaping them,
+          so a trailing backslash eats the closing quote and the service gets
+          a broken command line. install.bat avoids this; if you ever register
+          by hand, drop trailing backslashes (C:\data, not C:\data\).
+          ME_EOF
+          sed -i 's/^          //' out/OpenADS-Server/install/install.me
+          sed -i 's/$/\r/' out/OpenADS-Server/install/install.me
+          cat > out/OpenADS-Server/README.txt <<'RM_EOF'
+          OpenADS 1.09.76 Windows x64 server kit (pritpal) - TEST, NOT A RELEASE.
+
+          The exact binaries that passed your loopback test on 2026-11-29 and
+          Tim Stone's MLS2026 run on 2026-11-30 (test-10976-pritpal-kits), built
+          from release-1.09.76 source (f31f051c) with the mtfix88 toolchain
+          (winlibs GCC 10.2, mingw-w64 8, Harbour 694428e1 + rddads patch).
+          Hashes in SHA256.txt. No code changes in this kit - it is the tested
+          pair plus a fresh-box install layout.
+
+          Unzip in C:\ -> C:\OpenADS-Server, then one elevated command:
+            C:\OpenADS-Server\install\install.bat
+          See install\install.me.
+
+          Service: openads_serverd, auto-start, port 6262, challenge auth via
+          config\openads_vouch_auth.hrb. Config: config\openads.ini (edit
+          data=; restart the service afterwards).
+          RM_EOF
+          sed -i 's/^          //' out/OpenADS-Server/README.txt
+          sed -i 's/$/\r/' out/OpenADS-Server/README.txt
+
+      - name: Hash, zip, publish
+        shell: bash
+        run: |
+          set -euxo pipefail
+          (cd out/OpenADS-Server && sha256sum README.txt bin/openads_serverd.exe bin/openads_auth_worker.exe install/install.bat install/uninstall.bat install/install.me > SHA256.txt)
+          sed -i 's/$/\r/' out/OpenADS-Server/SHA256.txt
+          cat out/OpenADS-Server/SHA256.txt
+          (cd out && 7z a -tzip ../openads-1.09.76-pritpal-server-windows-x64.zip OpenADS-Server > /dev/null)
+          sha256sum openads-1.09.76-pritpal-server-windows-x64.zip | tee zip-sha.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server01-kit
+          path: openads-1.09.76-pritpal-server-windows-x64.zip
+          retention-days: 30
+
+      - name: Publish the server kit as a prerelease on the test tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euxo pipefail
+          gh release delete test-10976-server01 --yes --cleanup-tag 2>/dev/null || true
+          gh release create test-10976-server01 \
+            --repo bedipritpal/OpenADS \
+            --target test/10976-server01 \
+            --title "TEST server kit 1.09.76 pritpal (not a release)" \
+            --notes "TEST ONLY. Fresh-box Windows x64 server install kit: the exact TESTED server pair from test-10976-pritpal-kits (openads_serverd 3a26601c..., openads_auth_worker 4f214dc4..., hash-verified in CI, no code changes) in an unzip-and-run layout. Unzip in C:\ so you have C:\OpenADS-Server, put openads_vouch_auth.hrb in C:\OpenADS-Server\config, then one elevated command: C:\OpenADS-Server\install\install.bat - it writes config\openads.ini, registers the openads_serverd service with the config and Vouch auth module, and starts it. See install\install.me." \
+            --prerelease \
+            'openads-1.09.76-pritpal-server-windows-x64.zip'
+          gh release view test-10976-server01 --repo bedipritpal/OpenADS --json url,assets

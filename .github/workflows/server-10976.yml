@@ -3,7 +3,7 @@ name: server-10976-server01
 # Repackages the TESTED 1.09.76 Windows server pair from
 # test-10976-pritpal-kits (hash-pinned, never rebuilt) into his fresh-box
 # install layout: one root folder OpenADS-Server with bin / config /
-# install, and a one-command install.bat that writes openads.ini (his
+# install (v2: .hrb ACL glue + module self-test + firewall rule + re-run-safe), and a one-command install.bat that writes openads.ini (his
 # ##/# fence format), registers the openads_serverd service with --config
 # and --auth_module (no trailing backslashes anywhere - the 1.09.76
 # install_service quoting bug is real, verified in source) and starts it.
@@ -49,8 +49,10 @@ jobs:
           cat > out/OpenADS-Server/install/install.bat <<'BAT_EOF'
           @echo off
           setlocal
-          REM OpenADS 1.09.76 server kit (pritpal) - one-stop install.
+          REM OpenADS 1.09.76 server kit (pritpal) - one-stop install, v2.
           REM Run from an elevated Administrator command prompt.
+          REM Does: ini (first run), .hrb ACL glue, module self-test,
+          REM firewall rule, service registration, service (re)start.
 
           pushd "%~dp0.."
           set "ROOT=%CD%"
@@ -68,7 +70,7 @@ jobs:
           if not exist "%ROOT%\config\openads.ini" (
             (
               echo ##
-              echo # OpenADS server configuration - point data= at the real data folder.
+              echo # OpenADS server configuration
               echo ##
               echo host = 0.0.0.0
               echo port = 6262
@@ -87,29 +89,60 @@ jobs:
             echo Keeping existing %ROOT%\config\openads.ini
           )
 
+          REM --- Glue the auth module in -------------------------------
+          REM The auth worker refuses a .hrb whose ACL allows anyone except
+          REM SYSTEM, Administrators, or the launching account. A fresh copy
+          REM under C:\ inherits Users:Read and the probe fails. Lock it down.
           set "AUTH="
           if exist "%ROOT%\config\openads_vouch_auth.hrb" (
+            icacls "%ROOT%\config\openads_vouch_auth.hrb" /inheritance:r /grant "SYSTEM:R" /grant "Administrators:R"
             set "AUTH=--auth_module "%ROOT%\config\openads_vouch_auth.hrb""
-            echo Vouch auth module found - service will run challenge auth.
+            REM Self-test the module exactly the way the server probe does.
+            <nul set /p "_=P" | "%ROOT%\bin\openads_auth_worker.exe" "%ROOT%\config\openads_vouch_auth.hrb" > "%TEMP%\openads_probe.out" 2>&1
+            findstr /C:"READY" "%TEMP%\openads_probe.out" >nul
+            if errorlevel 1 (
+              echo AUTH MODULE PROBE FAILED - the worker said:
+              type "%TEMP%\openads_probe.out"
+              del "%TEMP%\openads_probe.out" 2>nul
+              echo Fix this before starting the service. See install\install.me.
+              exit /b 1
+            ) else (
+              del "%TEMP%\openads_probe.out" 2>nul
+              echo Auth module probe: READY
+            )
           ) else (
             echo NOTE: %ROOT%\config\openads_vouch_auth.hrb not found.
             echo Registering without it - add auth_user to openads.ini, or copy the .hrb and re-run.
           )
 
-          "%ROOT%\bin\openads_serverd.exe" --install-service --config "%ROOT%\config\openads.ini" %AUTH%
+          REM --- Firewall: inbound TCP 6262 ----------------------------
+          netsh advfirewall firewall show rule name="OpenADS 6262" >nul 2>&1
           if errorlevel 1 (
-            echo ERROR: service registration failed.
-            echo If the service already exists, run uninstall.bat first, then re-run this.
-            exit /b 1
+            netsh advfirewall firewall add rule name="OpenADS 6262" dir=in action=allow protocol=TCP localport=6262
+            echo Firewall rule "OpenADS 6262" added.
+          ) else (
+            echo Firewall rule "OpenADS 6262" already present.
           )
 
+          REM --- Service: register once, then (re)start ----------------
+          sc query openads_serverd >nul 2>&1
+          if errorlevel 1 (
+            "%ROOT%\bin\openads_serverd.exe" --install-service --config "%ROOT%\config\openads.ini" %AUTH%
+            if errorlevel 1 (
+              echo ERROR: service registration failed.
+              exit /b 1
+            )
+          ) else (
+            echo Service openads_serverd already registered - keeping its registration.
+            echo To re-register with different arguments, run install\uninstall.bat first.
+          )
+
+          sc stop openads_serverd >nul 2>&1
           sc start openads_serverd
           sc query openads_serverd
           echo.
           echo Done. Config: %ROOT%\config\openads.ini - data = C:\OpenADS-Data.
-          echo After any edit, restart:
-          echo   sc stop openads_serverd
-          echo   sc start openads_serverd
+          echo After any ini edit, restart: sc stop openads_serverd ^&^& sc start openads_serverd
           BAT_EOF
           sed -i 's/^          //' out/OpenADS-Server/install/install.bat
           sed -i 's/$/\r/' out/OpenADS-Server/install/install.bat
@@ -138,7 +171,7 @@ jobs:
         run: |
           set -euxo pipefail
           cat > out/OpenADS-Server/install/install.me <<'ME_EOF'
-          OpenADS 1.09.76 Windows x64 server kit (pritpal) - fresh-box install
+          OpenADS 1.09.76 Windows x64 server kit (pritpal) - fresh-box install, v2
 
           Layout after unzip (the root folder is OpenADS-Server, so unzipping
           in C:\ gives C:\OpenADS-Server):
@@ -151,13 +184,24 @@ jobs:
             2. openads_vouch_auth.hrb goes in C:\OpenADS-Server\config\ (done)
             3. Right-click Command Prompt -> Run as administrator, then:
                  C:\OpenADS-Server\install\install.bat
-               It writes config\openads.ini (first run only), registers the
-               openads_serverd service with that config and the Vouch auth
-               module, and starts it.
-            4. config\openads.ini defaults data= to C:\OpenADS-Data, as always.
-               After any edit, restart:
-                 sc stop openads_serverd
-                 sc start openads_serverd
+
+          install.bat does all of it:
+            - writes config\openads.ini (first run only; data = C:\OpenADS-Data)
+            - glues the .hrb in: locks its ACL to SYSTEM + Administrators.
+              The auth worker refuses a .hrb that Users/Everyone can read, and
+              a fresh copy under C:\ inherits Users:Read - this step is what
+              makes the module load (the old hrb_acl drill, now built in).
+            - self-tests the module exactly like the server probe does and
+              prints READY (or the worker's own error line) before going on
+            - adds the inbound firewall rule "OpenADS 6262" (skips if present)
+            - registers the openads_serverd service with the config and the
+              Vouch auth module (skips registration if already registered;
+              uninstall.bat first if you want different arguments)
+            - restarts the service so the current ini takes effect
+
+          Re-running install.bat is safe: it keeps your ini and the existing
+          registration, re-locks the .hrb ACL, re-tests the module, and
+          restarts the service.
 
           Remove the service (elevated):
             C:\OpenADS-Server\install\uninstall.bat
@@ -179,6 +223,10 @@ jobs:
           (winlibs GCC 10.2, mingw-w64 8, Harbour 694428e1 + rddads patch).
           Hashes in SHA256.txt. No code changes in this kit - it is the tested
           pair plus a fresh-box install layout.
+
+          v2: install.bat now also locks the .hrb ACL (SYSTEM + Administrators -
+          the worker refuses a Users-readable module), self-tests the module,
+          adds the TCP 6262 firewall rule, and is safe to re-run.
 
           Unzip in C:\ -> C:\OpenADS-Server, then one elevated command:
             C:\OpenADS-Server\install\install.bat

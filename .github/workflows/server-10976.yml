@@ -213,12 +213,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euxo pipefail
-          gh release delete test-10976-server01 --yes --cleanup-tag 2>/dev/null || true
-          gh release create test-10976-server01 \
+          if gh release view test-10976-server01 --repo bedipritpal/OpenADS > /dev/null 2>&1; then
+            gh release upload test-10976-server01 --repo bedipritpal/OpenADS \
+              'openads-1.09.76-pritpal-server-windows-x64.zip' --clobber
+          else
+            gh release create test-10976-server01 \
             --repo bedipritpal/OpenADS \
             --target test/10976-server01 \
             --title "TEST server kit 1.09.76 pritpal (not a release)" \
             --notes "TEST ONLY. Fresh-box Windows x64 server install kit: the exact TESTED server pair from test-10976-pritpal-kits (openads_serverd 3a26601c..., openads_auth_worker 4f214dc4..., hash-verified in CI, no code changes) in an unzip-and-run layout. Unzip in C:\ so you have C:\OpenADS-Server, put openads_vouch_auth.hrb in C:\OpenADS-Server\config, then one elevated command: C:\OpenADS-Server\install\install.bat - it writes config\openads.ini, registers the openads_serverd service with the config and Vouch auth module, and starts it. See install\install.me." \
             --prerelease \
             'openads-1.09.76-pritpal-server-windows-x64.zip'
+          fi
           gh release view test-10976-server01 --repo bedipritpal/OpenADS --json url,assets

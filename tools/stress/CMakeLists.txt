@@ -67,3 +67,13 @@ if(NOT WIN32)
     find_package(Threads REQUIRED)
     target_link_libraries(openads_remote_random PRIVATE Threads::Threads)
 endif()
+
+# Per-session-limit load probe (test tool).
+add_executable(openads_limits_probe limits_probe.cpp)
+target_link_libraries(openads_limits_probe PRIVATE openads_core)
+target_include_directories(openads_limits_probe PRIVATE
+    ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/include)
+if(NOT WIN32)
+    find_package(Threads REQUIRED)
+    target_link_libraries(openads_limits_probe PRIVATE Threads::Threads)
+endif()

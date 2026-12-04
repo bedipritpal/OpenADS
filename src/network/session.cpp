@@ -1675,7 +1675,9 @@ DispatchResult Session::dispatch(const Frame& f) {
         return {err("Management session only", openads::AE_ACCESS_DENIED), true};
     if (sess_conn_ && f.opcode == Opcode::Connect)
         return {err("Already connected", openads::AE_ACCESS_DENIED), true};
-    if ((f.opcode == Opcode::OpenTable || f.opcode == Opcode::ExecuteSQL) && tbls_.size() + cursor_tbls_.size() >= 256)
+    if ((f.opcode == Opcode::OpenTable || f.opcode == Opcode::ExecuteSQL) &&
+        srv_->session_table_limit() != 0 &&
+        tbls_.size() + cursor_tbls_.size() >= srv_->session_table_limit())
         return {err("Session table limit", openads::AE_ACCESS_DENIED), false};
     // Wire table handlers can operate directly on engine handles, without
     // ABI ACL checks. Enforce authenticated dictionary authority centrally.
@@ -3409,7 +3411,8 @@ DispatchResult Session::dispatch(const Frame& f) {
                 f.payload[8] == 1 && rn == tbl->recno();
             const auto lock_key = (static_cast<std::uint64_t>(id) << 32) | rn;
             if (f.opcode == Opcode::LockRecord && explicit_record_locks_.count(lock_key) == 0 &&
-                explicit_record_locks_.size() >= 4096) {
+                (srv_->session_record_lock_limit() != 0 &&
+                 explicit_record_locks_.size() >= srv_->session_record_lock_limit())) {
                 reply = err("Session record-lock limit", openads::AE_ACCESS_DENIED); break;
             }
             openads::mgmt::set_current_lock_owner(
@@ -4599,7 +4602,8 @@ DispatchResult Session::dispatch(const Frame& f) {
                 if (pos + 2 <= f.payload.size()) {
                     mode = read_u16_le(f.payload.data() + pos);
                 }
-                if (files_.size() >= openads::engine::kMaxSessionFiles) {
+                if (srv_->session_file_limit() != 0 &&
+                    files_.size() >= srv_->session_file_limit()) {
                     reply = err("too many open files",
                                 openads::AE_INTERNAL_ERROR);
                     break;
@@ -5231,7 +5235,8 @@ DispatchResult Session::dispatch(const Frame& f) {
             const bool whole_file_cover =
                 tbl->open_mode() == openads::engine::OpenMode::Exclusive ||
                 tbl->is_table_locked();
-            if (!whole_file_cover && explicit_record_locks_.size() >= 4096) {
+            if (!whole_file_cover && (srv_->session_record_lock_limit() != 0 &&
+                 explicit_record_locks_.size() >= srv_->session_record_lock_limit())) {
                 reply = err("Session record-lock limit", openads::AE_ACCESS_DENIED); break;
             }
             auto diag_name = tbl_open_paths_.find(id);

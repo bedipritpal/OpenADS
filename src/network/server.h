@@ -86,6 +86,16 @@ public:
     bool               running() const noexcept { return running_.load(); }
     void               stop() noexcept;
 
+    // Per-session cap on open tables + SQL cursors (0 = unlimited).
+    void set_session_table_limit(std::uint32_t n) noexcept { session_table_limit_ = n; }
+    std::uint32_t session_table_limit() const noexcept { return session_table_limit_; }
+    // Per-session cap on explicit record locks (0 = unlimited).
+    void set_session_record_lock_limit(std::uint32_t n) noexcept { session_record_lock_limit_ = n; }
+    std::uint32_t session_record_lock_limit() const noexcept { return session_record_lock_limit_; }
+    // Per-session cap on files open through OAds_FOpen/FCreate (0 = unlimited).
+    void set_session_file_limit(std::uint32_t n) noexcept { session_file_limit_ = n; }
+    std::uint32_t session_file_limit() const noexcept { return session_file_limit_; }
+
     // Opt-in established-session policy, configured before start. Zero never expires
     // established DBF sessions for application inactivity.
     void set_established_session_idle_seconds(std::uint32_t seconds) noexcept {
@@ -237,6 +247,9 @@ private:
     // sessions_mu_ (this takes it).
     void reap_finished_threads_();
 
+    std::uint32_t session_table_limit_ = 0;
+    std::uint32_t session_record_lock_limit_ = 0;
+    std::uint32_t session_file_limit_ = 32;
     SessionClock session_clock_ = nullptr;
     std::uint32_t established_session_idle_seconds_ = 0;
     Socket                   listener_;

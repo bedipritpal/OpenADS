@@ -301,7 +301,7 @@ jobs:
           EOT
           sed -i 's/^          //' "kit-out/$K/install/rollback-tc88.ps1"
           (cd "kit-out/$K" && sha256sum bin/* other/* install/* > ../SHA256SUMS.tmp && mv ../SHA256SUMS.tmp other/SHA256SUMS.txt)
-          (cd kit-out && zip -q -r "../$K.zip" "$K")
+          (cd kit-out && 7z a -tzip -bso0 -bsp0 "../$K.zip" "$K")
           sha256sum "$K.zip" | tee "$K.zip.sha256"
 
       - uses: actions/upload-artifact@v4

@@ -1,0 +1,344 @@
+name: limits-10976pp (ini-configurable session caps, 1.09.76++ test kit)
+
+on:
+  push:
+    branches:
+      - test/10976pp-limits
+    paths:
+      - .github/workflows/limits-10976pp.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: limits-10976pp
+  cancel-in-progress: false
+
+env:
+  KIT_VERSION: 1.09.76pp-limits-test
+
+jobs:
+  linux-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Ninja
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build
+
+      - name: Configure
+        run: cmake --preset ninja-clang -DOPENADS_WARNINGS_AS_ERRORS=OFF
+
+      - name: Build unit tests, server and load probe
+        run: cmake --build build/ninja-clang --config Release --target openads_unit_tests openads_serverd openads_limits_probe -j4
+
+      - name: ini unit tests for the new keys (blocking)
+        run: |
+          set -euxo pipefail
+          UT=$(find build/ninja-clang -name openads_unit_tests -type f | head -1)
+          "$UT" -tc='parse_ini*'
+
+      - name: Seed 500 tables with CDX indexes
+        run: |
+          set -euxo pipefail
+          LP=$(find build/ninja-clang -name openads_limits_probe -type f | head -1)
+          mkdir -p /tmp/data500
+          "$LP" seed /tmp/data500 500
+          ls /tmp/data500 | wc -l
+
+      - name: Session table cap behaviour (blocking)
+        run: |
+          set -uo pipefail
+          SD=$(realpath $(find build/ninja-clang -name openads_serverd -type f | head -1))
+          LP=$(realpath $(find build/ninja-clang -name openads_limits_probe -type f | head -1))
+          ulimit -n 65536
+          run_case() {
+            name="$1"; port="$2"; keyline="$3"; ntab="$4"
+            printf 'host = 127.0.0.1\nport = %s\ndata = /tmp/data500\n%s\n' "$port" "$keyline" > /tmp/case-$name.ini
+            "$SD" --config /tmp/case-$name.ini > /tmp/case-$name.log 2>&1 &
+            pid=$!
+            for i in $(seq 1 30); do ss -ltn | grep -q ":$port " && break; sleep 1; done
+            "$LP" run "$port" /tmp/data500 "$ntab" 1 0 | tee /tmp/case-$name.out
+            kill $pid 2>/dev/null; wait $pid 2>/dev/null
+          }
+          fail=0
+          run_case lim256 17401 'session_table_limit = 256' 300
+          grep -q 'opened=256 refused=44 ' /tmp/case-lim256.out || { echo 'FAIL lim256'; fail=1; }
+          run_case lim300 17402 'session_table_limit = 300' 500
+          grep -q 'opened=300 refused=200 ' /tmp/case-lim300.out || { echo 'FAIL lim300'; fail=1; }
+          run_case unlimited_zero 17403 'session_table_limit = 0' 500
+          grep -q 'opened=500 refused=0 ' /tmp/case-unlimited_zero.out || { echo 'FAIL unlimited_zero'; fail=1; }
+          run_case default 17404 '' 500
+          grep -q 'opened=500 refused=0 ' /tmp/case-default.out || { echo 'FAIL default'; fail=1; }
+          printf 'host = 127.0.0.1\nport = 17405\ndata = /tmp/data500\nsession_table_limit = many\n' > /tmp/case-bad.ini
+          if timeout 15 "$SD" --config /tmp/case-bad.ini > /tmp/case-bad.log 2>&1; then echo 'FAIL bad value accepted'; fail=1; fi
+          grep -i 'session_table_limit' /tmp/case-bad.log || { echo 'FAIL no error text for bad value'; fail=1; }
+          exit $fail
+
+      - name: 15 instances x 500 tables with indexes, mixed load (reported, not blocking)
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          SD=$(realpath $(find build/ninja-clang -name openads_serverd -type f | head -1))
+          LP=$(realpath $(find build/ninja-clang -name openads_limits_probe -type f | head -1))
+          ulimit -n 65536
+          printf 'host = 127.0.0.1\nport = 17410\ndata = /tmp/data500\n' > /tmp/load.ini
+          "$SD" --config /tmp/load.ini > /tmp/load-server.log 2>&1 &
+          pid=$!
+          for i in $(seq 1 30); do ss -ltn | grep -q ":17410 " && break; sleep 1; done
+          echo "before: $(grep -E 'VmRSS|Threads' /proc/$pid/status | tr '\n' ' ') fds=$(ls /proc/$pid/fd | wc -l)"
+          ( while kill -0 $pid 2>/dev/null; do
+              echo "$(date +%T) $(grep -E 'VmRSS' /proc/$pid/status | tr -s ' ' | tr '\n' ' ') $(grep Threads /proc/$pid/status | tr -s ' ' | tr '\n' ' ') fds=$(ls /proc/$pid/fd 2>/dev/null | wc -l) conns=$(ss -tn state established '( sport = :17410 )' | tail -n +2 | wc -l)"
+              sleep 2
+            done > /tmp/load-samples.txt ) &
+          sampler=$!
+          "$LP" run 17410 /tmp/data500 500 15 20 | tee /tmp/load.out
+          echo "after: $(grep -E 'VmRSS|Threads|VmHWM' /proc/$pid/status | tr '\n' ' ') fds=$(ls /proc/$pid/fd | wc -l)"
+          echo "--- samples (peak rows by fds):"; sort -t= -k2 -n /tmp/load-samples.txt | tail -3
+          echo "--- server log tail:"; tail -5 /tmp/load-server.log
+          kill $pid 2>/dev/null; wait $pid 2>/dev/null; kill $sampler 2>/dev/null
+          grep -q 'refused=0 ' /tmp/load.out && grep -q 'conn_fail=0' /tmp/load.out && grep -q 'churn_fail=0' /tmp/load.out
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: limits-linux-logs
+          path: |
+            /tmp/case-*.out
+            /tmp/case-*.log
+            /tmp/load.out
+            /tmp/load-samples.txt
+            /tmp/load-server.log
+
+  win-kit:
+    runs-on: windows-2022
+    timeout-minutes: 150
+    needs: linux-tests
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download pinned winlibs GCC 10.2 x86_64 (the mtfix88 / tc88 toolchain, asset 32966472)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $headers=@{Accept='application/octet-stream';Authorization="Bearer $env:GH_TOKEN"}
+          Invoke-WebRequest -Headers $headers 'https://api.github.com/repos/brechtsanders/winlibs_mingw/releases/assets/32966472' -OutFile "$env:RUNNER_TEMP/winlibs.7z"
+          if((Get-FileHash "$env:RUNNER_TEMP/winlibs.7z" -Algorithm SHA256).Hash.ToLower() -ne '1e525afc8a3362a1054d7a9a44c8f496a7a652b224b79dbf4b6e5ca8c1012b74'){throw 'Winlibs hash mismatch'}
+          & 7z x "$env:RUNNER_TEMP/winlibs.7z" "-o$env:RUNNER_TEMP/winlibs64" -y
+
+      - name: Build Harbour 694428e1 (shipped-76 Harbour + rddads patch) with GCC 10.2
+        shell: bash
+        run: |
+          set -euxo pipefail
+          export PATH="$(cygpath -u "$RUNNER_TEMP/winlibs64/mingw64/bin"):$PATH"
+          test "$(gcc -dumpversion)" = 10.2.0
+          test "$(gcc -dumpmachine)" = x86_64-w64-mingw32
+          mkdir "$RUNNER_TEMP/harbour-server"
+          git -C "$RUNNER_TEMP/harbour-server" init -q
+          git -C "$RUNNER_TEMP/harbour-server" fetch -q --depth 1 https://github.com/harbour/core.git 694428e1c12f726675b19324d62167fa77d68185
+          git -C "$RUNNER_TEMP/harbour-server" checkout -q --detach FETCH_HEAD
+          git -C "$RUNNER_TEMP/harbour-server" apply --check "$GITHUB_WORKSPACE/patches/harbour/rddads-pending-fields.patch"
+          git -C "$RUNNER_TEMP/harbour-server" apply "$GITHUB_WORKSPACE/patches/harbour/rddads-pending-fields.patch"
+          export HB_PLATFORM=win HB_COMPILER=mingw64 HB_BUILD_CONTRIBS=no HB_BUILD_DYN=no HB_BUILD_3RDEXT=no
+          mingw32-make -C "$RUNNER_TEMP/harbour-server" -j2
+
+      - name: Build the server pair (same recipe as the tc88 pair)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          export PATH="$(cygpath -u "$RUNNER_TEMP/winlibs64/mingw64/bin"):$PATH"
+          HB="$(cygpath -m "$RUNNER_TEMP/harbour-server")"
+          cmake -S . -B build-limits -G Ninja \
+            -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS=-D_WIN32_WINNT=0x0600 -DCMAKE_CXX_FLAGS=-D_WIN32_WINNT=0x0600 \
+            -DCMAKE_SHARED_LINKER_FLAGS="-static -static-libgcc -static-libstdc++" \
+            -DOPENADS_BUILD_TESTS=OFF \
+            -DOPENADS_WITH_HTTP=OFF \
+            -DOPENADS_WITH_TLS=ON \
+            -DOPENADS_VERSION_FORCE=1.09.76-tc88-limits-test \
+            -DOPENADS_WITH_HARBOUR_UDF=ON \
+            -DHARBOUR_COMPILER="$HB/bin/win/mingw64/harbour.exe" \
+            -DHARBOUR_INCLUDE_DIR="$HB/include" \
+            -DHARBOUR_LIB_DIR="$HB/lib/win/mingw64" \
+            -DOPENADS_HARBOUR_LIBS="hbvmmt;hbrtl;hbmacro;hbpcre;hblang;hbcpage;hbrdd;rddfpt;rddntx;hbsix;hbcommon" \
+            -DOPENADS_WARNINGS_AS_ERRORS=OFF
+          cmake --build build-limits --target openads_serverd openads_auth_worker -j2
+          mkdir -p output
+          cp build-limits/tools/serverd/openads_serverd.exe build-limits/tools/serverd/openads_auth_worker.exe output/
+          for f in output/openads_serverd.exe output/openads_auth_worker.exe; do
+            objdump -f "$f" | tee -a output/pe-check.txt
+            objdump -f "$f" | grep -q 'pei-x86-64'
+          done
+          output/openads_serverd.exe --help > output/serverd-help.txt 2>&1 || true
+          grep -i 'session_table_limit' output/serverd-help.txt
+
+      - name: Smoke the ini keys on Windows (valid starts, bad value is refused)
+        shell: bash
+        run: |
+          set -uxo pipefail
+          mkdir -p smoke/data
+          printf 'host = 127.0.0.1\nport = 16311\ndata = smoke/data\nsession_table_limit = 0\nsession_record_lock_limit = 0\nsession_file_limit = 32\nmax_sessions = 0\n' > smoke/ok.ini
+          output/openads_serverd.exe --config smoke/ok.ini > smoke/ok.log 2>&1 &
+          SRV=$!
+          up=0
+          for i in $(seq 1 30); do
+            netstat -ano | grep LISTENING | grep -q ':16311 ' && { up=1; break; }
+            sleep 1
+          done
+          kill $SRV 2>/dev/null || true
+          cat smoke/ok.log || true
+          test "$up" = 1
+          for key in session_table_limit session_record_lock_limit session_file_limit; do
+            printf 'host = 127.0.0.1\nport = 16312\ndata = smoke/data\n%s = many\n' "$key" > smoke/bad.ini
+            if timeout 15 output/openads_serverd.exe --config smoke/bad.ini > smoke/bad.log 2>&1; then echo "bad $key accepted"; exit 1; fi
+            grep -i "$key" smoke/bad.log
+          done
+
+      - name: Package the kit (bin / other / install, pritpal layout)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          K=openads-1.09.76pp-limits-pritpal
+          rm -rf kit-out; mkdir -p "kit-out/$K/bin" "kit-out/$K/other" "kit-out/$K/install"
+          cp output/openads_serverd.exe output/openads_auth_worker.exe "kit-out/$K/bin/"
+          echo "$GITHUB_SHA" > "kit-out/$K/other/source-commit.txt"
+          cat > "kit-out/$K/other/openads.ini.sample" <<'EOT'
+          ##
+          #
+          # Every per-session limit below is optional. Default shown. 0 = unlimited.
+          #
+          host                      = 0.0.0.0
+          port                      = 6262
+          data                      = C:/OpenADS-Data/
+          enableFileFunc            = 1
+          legacy_paths              = 1
+          max_sessions              = 0
+          backlog                   = 512
+          session_table_limit       = 0
+          session_record_lock_limit = 0
+          session_file_limit        = 32
+          auth_user                 = user:pass
+          #
+          ##
+          EOT
+          sed -i 's/^          //' "kit-out/$K/other/openads.ini.sample"
+          cat > "kit-out/$K/install/install.me" <<'EOT'
+          OpenADS 1.09.76pp limits test - server pair swap (Windows x64)
+
+          What it is: your current 1.09.76 tc88 server pair plus ini-configurable limits.
+          Only openads_serverd.exe and openads_auth_worker.exe change. Client, ini,
+          .hrb and data are not touched. No ini edit is needed: the new defaults are
+          unlimited tables and record locks per session, unlimited max_sessions when
+          the ini has no max_sessions line, and 32 files per session for OAds_F*().
+
+          1. Unzip anywhere, e.g. C:\openads-kits\
+          2. PowerShell as administrator:
+               cd <kit>\install
+               powershell -ExecutionPolicy Bypass -File .\swap-limits.ps1
+             It finds each openads_serverd service, stops it, saves the current pair as
+             openads_serverd.tc88.exe and openads_auth_worker.tc88.exe next to it,
+             copies the new pair in, starts the service.
+          3. Rollback, same folder:
+               powershell -ExecutionPolicy Bypass -File .\rollback-tc88.ps1
+
+          Ini keys (optional): session_table_limit, session_record_lock_limit,
+          session_file_limit, max_sessions. See other\openads.ini.sample.
+          Connected sessions drop for a few seconds while the service restarts.
+          EOT
+          sed -i 's/^          //' "kit-out/$K/install/install.me"
+          cat > "kit-out/$K/install/swap-limits.ps1" <<'EOT'
+          #requires -RunAsAdministrator
+          $ErrorActionPreference = 'Stop'
+          $kitBin = Join-Path (Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)) 'bin'
+          $services = Get-CimInstance Win32_Service | Where-Object { $_.PathName -match 'openads_serverd' }
+          if (-not $services) { throw 'No Windows service with openads_serverd.exe found. Nothing changed.' }
+          foreach ($s in $services) {
+            if ($s.PathName -match '^"([^"]+)"') { $exe = $Matches[1] } else { $exe = ($s.PathName -split ' ')[0] }
+            $dir = Split-Path -Parent $exe
+            $worker = Join-Path $dir 'openads_auth_worker.exe'
+            Write-Host "Service $($s.Name): $exe"
+            if (-not (Test-Path $worker)) { throw "openads_auth_worker.exe not found next to $exe" }
+            if ((Test-Path (Join-Path $dir 'openads_serverd.tc88.exe')) -or (Test-Path (Join-Path $dir 'openads_auth_worker.tc88.exe'))) { throw "A .tc88 backup already exists in $dir. Not overwriting it. Run rollback-tc88.ps1 first or move the backup." }
+            Stop-Service $s.Name -Force
+            Copy-Item $exe (Join-Path $dir 'openads_serverd.tc88.exe') -Force
+            Copy-Item $worker (Join-Path $dir 'openads_auth_worker.tc88.exe') -Force
+            Copy-Item (Join-Path $kitBin 'openads_serverd.exe') $exe -Force
+            Copy-Item (Join-Path $kitBin 'openads_auth_worker.exe') $worker -Force
+            Start-Service $s.Name
+            Start-Sleep -Seconds 2
+            if ((Get-Service $s.Name).Status -ne 'Running') { throw "Service $($s.Name) failed to start. Run rollback-tc88.ps1" }
+            Write-Host '  -> restarted on the limits build'
+          }
+          Write-Host 'Done. Rollback: powershell -ExecutionPolicy Bypass -File .\rollback-tc88.ps1'
+          EOT
+          sed -i 's/^          //' "kit-out/$K/install/swap-limits.ps1"
+          cat > "kit-out/$K/install/rollback-tc88.ps1" <<'EOT'
+          #requires -RunAsAdministrator
+          $ErrorActionPreference = 'Stop'
+          $services = Get-CimInstance Win32_Service | Where-Object { $_.PathName -match 'openads_serverd' }
+          if (-not $services) { throw 'No Windows service with openads_serverd.exe found.' }
+          foreach ($s in $services) {
+            if ($s.PathName -match '^"([^"]+)"') { $exe = $Matches[1] } else { $exe = ($s.PathName -split ' ')[0] }
+            $dir = Split-Path -Parent $exe
+            $worker = Join-Path $dir 'openads_auth_worker.exe'
+            $oldExe = Join-Path $dir 'openads_serverd.tc88.exe'
+            $oldWrk = Join-Path $dir 'openads_auth_worker.tc88.exe'
+            Write-Host "Service $($s.Name): rolling back to the previous pair"
+            if (-not (Test-Path $oldExe) -or -not (Test-Path $oldWrk)) { throw "Backup pair not found in $dir - cannot roll back automatically." }
+            Stop-Service $s.Name -Force
+            Copy-Item $oldExe $exe -Force
+            Copy-Item $oldWrk $worker -Force
+            Start-Service $s.Name
+            Start-Sleep -Seconds 2
+            if ((Get-Service $s.Name).Status -ne 'Running') { throw "Service $($s.Name) failed to start after rollback - check the service log." }
+            Write-Host '  -> back on the previous pair'
+          }
+          EOT
+          sed -i 's/^          //' "kit-out/$K/install/rollback-tc88.ps1"
+          (cd "kit-out/$K" && sha256sum bin/* other/* install/* > ../SHA256SUMS.tmp && mv ../SHA256SUMS.tmp other/SHA256SUMS.txt)
+          (cd kit-out && zip -q -r "../$K.zip" "$K")
+          sha256sum "$K.zip" | tee "$K.zip.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kit-limits
+          path: |
+            openads-1.09.76pp-limits-pritpal.zip
+            openads-1.09.76pp-limits-pritpal.zip.sha256
+
+      - name: Create prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euxo pipefail
+          cat > RELEASE_NOTES.md <<'NOTES'
+          # OpenADS 1.09.76pp limits test - Pritpal kit
+          Pritpal Bedi
+
+          Test kit, not a release. Windows x64 server pair only (openads_serverd.exe,
+          openads_auth_worker.exe), built from release-1.09.76 source with the tc88
+          toolchain recipe, plus ini-configurable per-session caps:
+
+          - session_table_limit (was hard-coded 256): default 0 = unlimited
+          - session_record_lock_limit (was hard-coded 4096): default 0 = unlimited
+          - session_file_limit (OAds_FOpen/FCreate files, was 32): default 32, 0 = unlimited
+          - max_sessions: default unlimited when the ini, command line and
+            OPENADS_SERVER_MAX_SESSIONS do not set it (was 500)
+
+          Zip: one folder with bin/, other/, install/. install/swap-limits.ps1 swaps the
+          pair into every openads_serverd service and keeps the old pair as *.tc88.exe;
+          install/rollback-tc88.ps1 restores it.
+
+          CI on this commit: ini unit tests, cap behaviour (256 refuses #257, 300, 0,
+          default), and a 15 instance x 500 table mixed load run on Linux. Results are in
+          the workflow run. The Windows pair itself is smoke-tested for ini parsing only.
+          NOTES
+          sed -i 's/^          //' RELEASE_NOTES.md
+          gh release create -R bedipritpal/OpenADS "v${KIT_VERSION}" openads-1.09.76pp-limits-pritpal.zip openads-1.09.76pp-limits-pritpal.zip.sha256 --target "$GITHUB_SHA" --prerelease --latest=false --title "OpenADS 1.09.76pp limits test kit (pritpal layout)" --notes-file RELEASE_NOTES.md
+          gh release view -R bedipritpal/OpenADS "v${KIT_VERSION}" --json tagName,isPrerelease,url,assets

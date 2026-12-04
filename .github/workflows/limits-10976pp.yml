@@ -75,7 +75,7 @@ jobs:
           grep -q 'opened=500 refused=0 ' /tmp/case-default.out || { echo 'FAIL default'; fail=1; }
           printf 'host = 127.0.0.1\nport = 17405\ndata = /tmp/data500\nsession_table_limit = many\n' > /tmp/case-bad.ini
           if timeout 15 "$SD" --config /tmp/case-bad.ini > /tmp/case-bad.log 2>&1; then echo 'FAIL bad value accepted'; fail=1; fi
-          grep -i 'session_table_limit' /tmp/case-bad.log || { echo 'FAIL no error text for bad value'; fail=1; }
+          grep -q 'invalid or unreadable configuration' /tmp/case-bad.log || { echo 'FAIL no config error for bad value'; fail=1; }
           exit $fail
 
       - name: 15 instances x 500 tables with indexes, mixed load (reported, not blocking)
@@ -196,7 +196,7 @@ jobs:
           for key in session_table_limit session_record_lock_limit session_file_limit; do
             printf 'host = 127.0.0.1\nport = 16312\ndata = smoke/data\n%s = many\n' "$key" > smoke/bad.ini
             if timeout 15 output/openads_serverd.exe --config smoke/bad.ini > smoke/bad.log 2>&1; then echo "bad $key accepted"; exit 1; fi
-            grep -i "$key" smoke/bad.log
+            grep -q 'invalid or unreadable configuration' smoke/bad.log
           done
 
       - name: Package the kit (bin / other / install, pritpal layout)

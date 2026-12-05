@@ -201,6 +201,15 @@ bool parse_ini(const std::string& text, IniConfig& out, std::string& error) {
             }
             out.session_record_lock_limit = static_cast<std::uint32_t>(n);
             out.has_session_record_lock_limit = true;
+        } else if (key == "table_record_lock_limit" || key == "tablerecordlocklimit") {
+            unsigned long n = 0;
+            if (!parse_uint(val, 0xFFFFFFFFul, n)) {
+                error = "line " + std::to_string(lineno) +
+                        ": table_record_lock_limit must be a non-negative integer";
+                return false;
+            }
+            out.table_record_lock_limit = static_cast<std::uint32_t>(n);
+            out.has_table_record_lock_limit = true;
         } else if (key == "session_file_limit" || key == "sessionfilelimit") {
             unsigned long n = 0;
             if (!parse_uint(val, 0xFFFFFFFFul, n)) {

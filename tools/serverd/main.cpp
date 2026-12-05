@@ -12,6 +12,7 @@
 // `--service` (used internally by the SCM dispatcher; not for
 // interactive use).
 
+#include "engine/record_lock_limit.h"
 #include "mgmt/error_log.h"
 #include "util/log.h"
 #include "mgmt/mg_stats.h"
@@ -72,6 +73,7 @@ void usage(const char* argv0) {
         "  --backlog    listen() backlog (default: env OPENADS_SERVER_BACKLOG,\n"
         "               else 256; ini: backlog)\n"
         "  --established_session_idle_seconds N  DBF idle cutoff (seconds; default 0=never)\n"
+        "  (ini only) table_record_lock_limit N  per-table-handle held record-lock cap on remote tables (0=unlimited; default 0)\n"
         "  --session_table_limit N  per-session open table+cursor cap (0=unlimited; default 0)\n"
         "  --max_sessions N  cap on concurrent client sessions\n"
         "               (default: env OPENADS_SERVER_MAX_SESSIONS, else 500;\n"
@@ -150,6 +152,7 @@ struct Args {
     std::uint32_t session_table_limit = 0;
     std::uint32_t session_record_lock_limit = 0;
     std::uint32_t session_file_limit = 32;
+    std::uint32_t table_record_lock_limit = 0;
     bool has_max_sessions = false;
     std::string max_sessions_source;
     std::uint16_t http_port   = 0;
@@ -315,6 +318,7 @@ void apply_ini(const openads::serverd::IniConfig& cfg, Args& out) {
         out.established_session_idle_seconds = cfg.established_session_idle_seconds;
     if (cfg.has_session_table_limit) out.session_table_limit = cfg.session_table_limit;
     if (cfg.has_session_record_lock_limit) out.session_record_lock_limit = cfg.session_record_lock_limit;
+    if (cfg.has_table_record_lock_limit) out.table_record_lock_limit = cfg.table_record_lock_limit;
     if (cfg.has_session_file_limit) out.session_file_limit = cfg.session_file_limit;
     if (cfg.has_max_sessions) {
         out.max_sessions = cfg.max_sessions;
@@ -537,6 +541,7 @@ int run_server(const Args& args, bool console) {
     srv.set_session_table_limit(args.session_table_limit);
     srv.set_session_record_lock_limit(args.session_record_lock_limit);
     srv.set_session_file_limit(args.session_file_limit);
+    openads::engine::set_table_record_lock_limit(args.table_record_lock_limit);
     if(!args.auth_module.empty()) {
 #if defined(OPENADS_WITH_TLS) && defined(OPENADS_WITH_HARBOUR_UDF)
         if(!args.tls_cert_file.empty() || args.http_port!=0) {

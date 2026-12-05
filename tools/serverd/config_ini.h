@@ -58,6 +58,9 @@ struct IniConfig {
     std::uint32_t session_table_limit = 0;
     bool          has_session_record_lock_limit = false;
     std::uint32_t session_record_lock_limit = 0;
+    // Per-table-handle cap on held record locks on remote tables (0 = unlimited).
+    bool          has_table_record_lock_limit = false;
+    std::uint32_t table_record_lock_limit = 0;
     bool          has_session_file_limit = false;
     std::uint32_t session_file_limit = 32;
     bool          has_http_port = false;

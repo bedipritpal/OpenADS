@@ -69,7 +69,63 @@ static int seed(const std::string& dir, int n) {
     return 0;
 }
 
+// seedrows <dir> <rows>: one table big.dbf with <rows> records.
+static int seedrows(const std::string& dir, int rows) {
+    std::vector<UNSIGNED8> srv(dir.begin(), dir.end());
+    srv.push_back(0);
+    ADSHANDLE c = 0;
+    if (AdsConnect60(srv.data(), ADS_LOCAL_SERVER, nullptr, nullptr, 0, &c)) {
+        std::printf("seedrows: connect failed\n");
+        return 2;
+    }
+    UNSIGNED8 tn[] = "big.dbf", def[] = "ID,N,10,0;NAME,C,20,0", fid[] = "ID";
+    ADSHANDLE h = 0;
+    if (AdsCreateTable(c, tn, nullptr, ADS_CDX, ADS_ANSI, 0, 0, 0, def, &h)) {
+        std::printf("seedrows: create failed\n");
+        return 3;
+    }
+    for (int r = 1; r <= rows; ++r) {
+        AdsAppendRecord(h);
+        AdsSetDouble(h, fid, r);
+    }
+    AdsCloseTable(h);
+    AdsDisconnect(c);
+    std::printf("seeded big.dbf with %d rows in %s\n", rows, dir.c_str());
+    return 0;
+}
+
+// locks <port> <dir> <n>: lock records 1..n on ONE remote table handle
+// (shared open) and print how many were granted and the first refusal.
+static int locks(int port, const std::string& dir, int n) {
+    RemoteConnection rc;
+    if (!rc.connect("127.0.0.1", static_cast<std::uint16_t>(port), dir).has_value()) {
+        std::printf("LOCKS connect_failed\n");
+        return 2;
+    }
+    auto t = rc.open_table("big.dbf");
+    if (!t.has_value()) {
+        std::printf("LOCKS open_failed error=\"%s\"\n", t.error().message.c_str());
+        return 3;
+    }
+    const auto id = t.value().id;
+    int granted = 0, refused = 0;
+    int first_refused = 0;
+    std::string first_error;
+    for (int r = 1; r <= n; ++r) {
+        auto l = rc.lock_record(id, static_cast<std::uint32_t>(r));
+        if (l.has_value()) { ++granted; continue; }
+        if (refused++ == 0) { first_refused = r; first_error = l.error().message; }
+        if (refused >= 3) break;
+    }
+    std::printf("LOCKS attempted=%d granted=%d refused=%d first_refused_recno=%d first_error=\"%s\"\n",
+                n, granted, refused, first_refused, first_error.c_str());
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc >= 4 && std::string(argv[1]) == "seedrows") return seedrows(argv[2], std::atoi(argv[3]));
+    if (argc >= 5 && std::string(argv[1]) == "locks")
+        return locks(std::atoi(argv[2]), argv[3], std::atoi(argv[4]));
     if (argc >= 4 && std::string(argv[1]) == "seed") return seed(argv[2], std::atoi(argv[3]));
     if (argc < 7 || std::string(argv[1]) != "run") {
         std::printf("usage: limits_probe seed <dir> <n> | run <port> <dir> <n> <instances> <churn_s>\n");

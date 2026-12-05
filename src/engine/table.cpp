@@ -1,4 +1,5 @@
-﻿#include "engine/table.h"
+﻿#include "engine/record_lock_limit.h"
+#include "engine/table.h"
 
 #include "session/connection.h"
 
@@ -1294,7 +1295,7 @@ util::Result<void> Table::append_record() {
         return util::Error{7079, 0, "SQL execution budget exceeded", ""};
     // SQL INSERT and its internal appends do not pass the wire lock ledger.
     // Guard at the owning table before writing a durable blank record.
-    if (owner_ && owner_->remote_server() && recno_locks_.size() >= 4096 &&
+    if (owner_ && owner_->remote_server() && table_record_lock_limit_reached(recno_locks_.size()) &&
         (mode_ != OpenMode::Exclusive || type_ != TableType::Adt))
         return util::Error{openads::AE_ACCESS_DENIED, 0, "remote table record-lock limit", path_};
     bump_live_gen();
@@ -1376,7 +1377,7 @@ util::Result<void> Table::append_record() {
     // success when exclusive or FLocked). Taking the auto-lock there only
     // accumulates registrations that exclusive/FLock apps never release
     // (rddads adsRawLock/adsAppend skip the unlock in those modes) until
-    // the 4096 walls stop the 4097th append (the reporting user 2a, 2026-10-25).
+    // the per-table record-lock wall (once fixed at 4096) stops an append (the reporting user 2a, 2026-10-25).
     // Shared, non-FLocked tables retain the auto-lock unchanged.
     // Do NOT use the blocking kernel acquire: a peer FLock/Browse covers the VFP rec-lock
     // range and LockFileEx waits forever (B_BIG N=700 convoy). Retry with
@@ -2027,7 +2028,7 @@ util::Result<void> Table::lock_record_excl(std::uint32_t recno) {
     // UnlockRecord would leave the OS byte locked forever.
     if (recno_locks_.find(recno) != recno_locks_.end())
         return load_record_(recno);
-    if (owner_ && owner_->remote_server() && recno_locks_.size() >= 4096)
+    if (owner_ && owner_->remote_server() && table_record_lock_limit_reached(recno_locks_.size()))
         return util::Error{openads::AE_ACCESS_DENIED, 0, "remote table record-lock limit", path_};
     if (table_lock_) {
         // xBase semantics (hb_dbfRawLock REC_LOCK): a record lock while the
@@ -2053,7 +2054,7 @@ util::Result<void> Table::try_lock_record_excl(std::uint32_t recno) {
     // one UnlockRecord must release the OS byte even after repeated RLocks.
     if (recno_locks_.find(recno) != recno_locks_.end())
         return load_record_(recno);
-    if (owner_ && owner_->remote_server() && recno_locks_.size() >= 4096)
+    if (owner_ && owner_->remote_server() && table_record_lock_limit_reached(recno_locks_.size()))
         return util::Error{openads::AE_ACCESS_DENIED, 0, "remote table record-lock limit", path_};
     if (table_lock_) {
         recno_locks_.emplace(recno, LockHandle{});

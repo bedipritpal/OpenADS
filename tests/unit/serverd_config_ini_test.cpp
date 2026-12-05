@@ -261,3 +261,35 @@ TEST_CASE("diagnostics master is absent OFF and accepts explicit admin config on
     IniConfig cfg; std::string error;
     CHECK_FALSE(parse_ini("diagnostics=environment\n", cfg, error));
 }
+
+TEST_CASE("parse_ini table_record_lock_limit") {
+    auto absent = parse_ok("port = 6262\n");
+    CHECK_FALSE(absent.has_table_record_lock_limit);
+    CHECK(absent.table_record_lock_limit == 0);   // default = unlimited
+    auto v = parse_ok("table_record_lock_limit = 4096\n");
+    CHECK(v.has_table_record_lock_limit);
+    CHECK(v.table_record_lock_limit == 4096);
+    auto zero = parse_ok("tablerecordlocklimit = 0\n");
+    CHECK(zero.has_table_record_lock_limit);
+    CHECK(zero.table_record_lock_limit == 0);
+    auto big = parse_ok("table_record_lock_limit = 4294967295\n");
+    CHECK(big.table_record_lock_limit == 4294967295u);
+    IniConfig bad;
+    std::string err;
+    CHECK_FALSE(parse_ini("table_record_lock_limit = -1\n", bad, err));
+    CHECK(err.find("table_record_lock_limit") != std::string::npos);
+    CHECK_FALSE(parse_ini("table_record_lock_limit = many\n", bad, err));
+    CHECK_FALSE(parse_ini("table_record_lock_limit = 12abc\n", bad, err));
+    CHECK_FALSE(parse_ini("table_record_lock_limit = 4294967296\n", bad, err));
+}
+
+#include "engine/record_lock_limit.h"
+TEST_CASE("engine record-lock limit helper") {
+    using namespace openads::engine;
+    set_table_record_lock_limit(0);
+    CHECK_FALSE(table_record_lock_limit_reached(1000000));
+    set_table_record_lock_limit(4096);
+    CHECK_FALSE(table_record_lock_limit_reached(4095));
+    CHECK(table_record_lock_limit_reached(4096));
+    set_table_record_lock_limit(0);
+}

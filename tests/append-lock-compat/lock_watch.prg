@@ -20,7 +20,7 @@ PROCEDURE Main( cCfg )
    LOCAL aParts, cRDD, cTable, cUri, cDone, cOut
    LOCAL hConn := 0
    LOCAL nMax := 0, nProbes := 0, nPasses := 0, nLast, i, n := 1
-   LOCAL nT0, lLocked
+   LOCAL nT0, lLocked, nAdsL := 0
 
    IF cCfg == NIL .OR. ! hb_vfExists( cCfg )
       ErrorLevel( 1 )
@@ -56,38 +56,37 @@ PROCEDURE Main( cCfg )
       ENDIF
    ENDIF
 
+   /* wait for the main process to finish its operation (locks still held),
+      then probe every record with dbRLock from this second connection:
+      a failed dbRLock means another connection holds that record lock. */
    nT0 := Seconds()
    DO WHILE ! hb_vfExists( cDone ) .AND. Seconds() - nT0 < 120
-      nLast := W->( RecCount() )
-      IF nLast > 0
-         lLocked := .F.
-         FOR i := n TO Min( n + 63, nLast )
-            IF cRDD == "ADSCDX"
-               IF AdsIsRecordLocked( i )
-                  lLocked := .T.
-               ENDIF
-            ELSE
-               IF dbRLock( i )
-                  dbUnlock( i )
-               ELSE
-                  lLocked := .T.
-               ENDIF
-            ENDIF
-            nProbes++
-         NEXT
-         /* count locked rows in this block */
-         IF lLocked
-            nMax := Max( nMax, CountBlock( cRDD, n, Min( n + 63, nLast ) ) )
-         ENDIF
-         n += 64
-         IF n > nLast
-            n := 1
-            nPasses++
-         ENDIF
-      ELSE
-         hb_idleSleep( 0.05 )
-      ENDIF
+      hb_idleSleep( 0.05 )
    ENDDO
+   W->( dbCloseArea() )
+   IF cRDD == "ADSCDX"
+      dbUseArea( .T., "ADSCDX", cTable, "W", .T., .F., , hConn )
+   ELSE
+      dbUseArea( .T., "DBFCDX", cTable, "W", .T., .F. )
+   ENDIF
+   nLast := W->( RecCount() )
+   FOR i := 1 TO nLast
+      nProbes++
+      IF dbRLock( i )
+         dbUnlock( i )
+      ELSE
+         nMax++
+      ENDIF
+   NEXT
+   nPasses := 1
+   nAdsL := 0
+   IF cRDD == "ADSCDX"
+      FOR i := 1 TO nLast
+         IF AdsIsRecordLocked( i )
+            nAdsL++
+         ENDIF
+      NEXT
+   ENDIF
 
    W->( dbCloseArea() )
    IF cRDD == "ADSCDX"
@@ -95,7 +94,7 @@ PROCEDURE Main( cCfg )
    ENDIF
 
    FWrite2( cOut, "max=" + hb_ntos( nMax ) + " probes=" + hb_ntos( nProbes ) + ;
-            " passes=" + hb_ntos( nPasses ) )
+            " passes=" + hb_ntos( nPasses ) + " reccount=" + hb_ntos( nLast ) + " adsislocked=" + hb_ntos( nAdsL ) )
    RETURN
 
 STATIC FUNCTION CountBlock( cRDD, nFrom, nTo )

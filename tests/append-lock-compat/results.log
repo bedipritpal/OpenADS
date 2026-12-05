@@ -1,18 +1,18 @@
-RESULT|case=C1|dest=DBFCDX|mode=SHARED|ok=1|recs=10000|err=|gencode=0|subcode=0|aecode=0|elapsed=0.05|leaked=1|watchmax=0
+RESULT|case=C1|dest=DBFCDX|mode=SHARED|ok=1|recs=10000|err=|gencode=0|subcode=0|aecode=0|elapsed=0.04|leaked=1|watchmax=1
 RESULT|case=C2|dest=DBFCDX|mode=EXCLUSIVE|ok=1|recs=10000|err=|gencode=0|subcode=0|aecode=0|elapsed=0.01|leaked=0|watchmax=-1
-RESULT|case=C3|dest=DBFCDX|mode=FLOCK|ok=1|recs=10000|err=|gencode=0|subcode=0|aecode=0|elapsed=0.02|leaked=0|watchmax=-1
-RESULT|case=C5|dest=DBFCDX|mode=SHARED|ok=1|recs=5000|err=|gencode=0|subcode=0|aecode=0|elapsed=0.01|leaked=1|watchmax=-1
-RESULT|case=C6|dest=DBFCDX|mode=SHARED|ok=1|recs=5000|err=|gencode=0|subcode=0|aecode=0|elapsed=0.26|leaked=5000|watchmax=-1
-RESULT|case=C7|dest=DBFCDX|mode=SHARED|ok=1|recs=5000|err=|gencode=0|subcode=0|aecode=0|elapsed=0.12|leaked=5000|watchmax=-1
+RESULT|case=C3|dest=DBFCDX|mode=FLOCK|ok=1|recs=10000|err=|gencode=0|subcode=0|aecode=0|elapsed=0.02|leaked=0|watchmax=0
+RESULT|case=C5|dest=DBFCDX|mode=SHARED|ok=1|recs=5000|err=|gencode=0|subcode=0|aecode=0|elapsed=0.02|leaked=1|watchmax=1
+RESULT|case=C6|dest=DBFCDX|mode=SHARED|ok=1|recs=5000|err=|gencode=0|subcode=0|aecode=0|elapsed=0.25|leaked=5000|watchmax=5000
+RESULT|case=C7|dest=DBFCDX|mode=SHARED|ok=1|recs=5000|err=|gencode=0|subcode=0|aecode=0|elapsed=0.12|leaked=5000|watchmax=5000
 RESULT|case=C8A|dest=DBFCDX|mode=SHARED|ok=1|recs=5000|err=|gencode=0|subcode=0|aecode=0|elapsed=0.01|leaked=1|watchmax=-1
 RESULT|case=C8B|dest=DBFCDX|mode=SHARED|ok=1|recs=5000|err=|gencode=0|subcode=0|aecode=0|elapsed=0.01|leaked=1|watchmax=-1
-RESULT|case=C1|dest=ADSCDX|mode=SHARED|ok=1|recs=10000|err=|gencode=0|subcode=0|aecode=0|elapsed=1.33|leaked=0|watchmax=-1
-RESULT|case=C2|dest=ADSCDX|mode=EXCLUSIVE|ok=1|recs=10000|err=|gencode=0|subcode=0|aecode=0|elapsed=0.92|leaked=0|watchmax=-1
-RESULT|case=C3|dest=ADSCDX|mode=FLOCK|ok=1|recs=10000|err=|gencode=0|subcode=0|aecode=0|elapsed=0.80|leaked=10000|watchmax=-1
-RESULT|case=C5|dest=ADSCDX|mode=SHARED|ok=1|recs=5000|err=|gencode=0|subcode=0|aecode=0|elapsed=0.65|leaked=0|watchmax=-1
-RESULT|case=C6|dest=ADSCDX|mode=SHARED|ok=0|recs=4096|err=Session record-lock limit|gencode=32|subcode=7079|aecode=0|elapsed=0.51|leaked=4096|watchmax=-1
-RESULT|case=C7|dest=ADSCDX|mode=SHARED|ok=0|recs=4096|err=dbRLock returned .F.|gencode=0|subcode=0|aecode=0|elapsed=0.21|leaked=4096|watchmax=-1
-RESULT|case=C8A|dest=ADSCDX|mode=SHARED|ok=1|recs=5000|err=|gencode=0|subcode=0|aecode=0|elapsed=0.66|leaked=0|watchmax=-1
-RESULT|case=C8B|dest=ADSCDX|mode=SHARED|ok=1|recs=5000|err=|gencode=0|subcode=0|aecode=0|elapsed=0.65|leaked=0|watchmax=-1
-RESULT|case=C4A|dest=DBFCDX<-ADSCDX|mode=SHARED|ok=0|recs=0|err=OpenTable: open failed|gencode=21|subcode=7040|aecode=0|elapsed=0.00|leaked=0|watchmax=-1
-RESULT|case=C4B|dest=ADSCDX<-ADSCDX|mode=SHARED|ok=0|recs=0|err=OpenTable: open failed|gencode=21|subcode=7040|aecode=0|elapsed=0.00|leaked=0|watchmax=-1
+RESULT|case=C1|dest=ADSCDX|mode=SHARED|ok=1|recs=10000|err=|gencode=0|subcode=0|aecode=0|elapsed=1.13|leaked=0|watchmax=1
+RESULT|case=C2|dest=ADSCDX|mode=EXCLUSIVE|ok=1|recs=10000|err=|gencode=0|subcode=0|aecode=0|elapsed=0.90|leaked=0|watchmax=-1
+RESULT|case=C3|dest=ADSCDX|mode=FLOCK|ok=1|recs=10000|err=|gencode=0|subcode=0|aecode=0|elapsed=0.89|leaked=10000|watchmax=0
+RESULT|case=C5|dest=ADSCDX|mode=SHARED|ok=1|recs=5000|err=|gencode=0|subcode=0|aecode=0|elapsed=0.68|leaked=0|watchmax=1
+RESULT|case=C6|dest=ADSCDX|mode=SHARED|ok=0|recs=4096|err=Session record-lock limit|gencode=32|subcode=7079|aecode=0|elapsed=0.53|leaked=4096|watchmax=4096
+RESULT|case=C7|dest=ADSCDX|mode=SHARED|ok=0|recs=4096|err=dbRLock returned .F.|gencode=0|subcode=0|aecode=0|elapsed=0.26|leaked=4096|watchmax=4096
+RESULT|case=C8A|dest=ADSCDX|mode=SHARED|ok=1|recs=5000|err=|gencode=0|subcode=0|aecode=0|elapsed=0.67|leaked=0|watchmax=-1
+RESULT|case=C8B|dest=ADSCDX|mode=SHARED|ok=1|recs=5000|err=|gencode=0|subcode=0|aecode=0|elapsed=0.42|leaked=0|watchmax=-1
+RESULT|case=C4A|dest=DBFCDX<-ADSCDX|mode=SHARED|ok=1|recs=10000|err=|gencode=0|subcode=0|aecode=0|elapsed=0.06|leaked=1|watchmax=-1
+RESULT|case=C4B|dest=ADSCDX<-ADSCDX|mode=SHARED|ok=1|recs=10000|err=|gencode=0|subcode=0|aecode=0|elapsed=1.35|leaked=0|watchmax=-1

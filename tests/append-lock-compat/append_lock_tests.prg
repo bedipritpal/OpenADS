@@ -122,7 +122,7 @@ STATIC PROCEDURE CaseAppendFrom( cRDD, hConn, cCase, cMode )
    LOCAL lShared := ( cMode != "EXCLUSIVE" )
    LOCAL lOk := .T., cErr := "", nGen := 0, nSub := 0, nAE := 0, cAE := "", oErr
    LOCAL nT0, nEl, nRecs := 0, nLeaked := -1, nWatch := -1
-   LOCAL lWatch := ( cCase == "C1" .AND. ! Empty( s_cWatch ) )
+   LOCAL lWatch := ( ( cCase == "C1" .OR. cCase == "C3" ) .AND. ! Empty( s_cWatch ) )
    LOCAL cMarkR := s_cWork + "/watch.ready", cMarkD := s_cWork + "/watch.done"
    LOCAL cMarkO := s_cWork + "/watch.out"
 
@@ -170,6 +170,7 @@ STATIC PROCEDURE CaseAppendFrom( cRDD, hConn, cCase, cMode )
    ENDIF
 
    IF lWatch
+      ( cAlias )->( dbCommit() )
       FWriteStr( cMarkD, "done" )
       nWatch := WatchWait( cMarkO, 15 )
    ENDIF
@@ -184,10 +185,13 @@ STATIC PROCEDURE CaseAppendLoop( cRDD, hConn, cCase, lLockDefault )
 
    LOCAL cAlias := "D" + cCase
    LOCAL lOk := .T., cErr := "", nGen := 0, nSub := 0, nAE := 0, cAE := "", oErr
-   LOCAL nT0, nEl, i, nDone := 0, nLeaked := -1
+   LOCAL nT0, nEl, i, nDone := 0, nLeaked := -1, nWatch := -1
 
    FreshDest( cRDD, hConn, Lower( cCase ) + "dest.dbf", cAlias, .T. )
 
+   IF ! Empty( s_cWatch )
+      WatchBegin( cRDD, Lower( cCase ) + "dest.dbf" )
+   ENDIF
    nT0 := Seconds()
    SELECT ( cAlias )
    BEGIN SEQUENCE WITH {| e | Break( e ) }
@@ -215,8 +219,12 @@ STATIC PROCEDURE CaseAppendLoop( cRDD, hConn, cCase, lLockDefault )
       nEl += 86400
    ENDIF
 
+   ( cAlias )->( dbCommit() )
+   IF ! Empty( s_cWatch )
+      nWatch := WatchEnd()
+   ENDIF
    nLeaked := LeakedLocks( cRDD, cAlias, RecCount() )
-   Emit( cCase, cRDD, "SHARED", lOk, nDone, cErr, nGen, nSub, nAE, nEl, nLeaked, -1 )
+   Emit( cCase, cRDD, "SHARED", lOk, nDone, cErr, nGen, nSub, nAE, nEl, nLeaked, nWatch )
    ( cAlias )->( dbUnlockAll() )
    ( cAlias )->( dbCloseArea() )
    RETURN
@@ -227,7 +235,7 @@ STATIC PROCEDURE CaseRLockWall( cRDD, hConn, cCase )
 
    LOCAL cAlias := "D" + cCase
    LOCAL lOk := .T., cErr := "", nGen := 0, nSub := 0, nAE := 0, cAE := "", oErr
-   LOCAL nT0, nEl, i, nDone := 0, nLeaked := -1
+   LOCAL nT0, nEl, i, nDone := 0, nLeaked := -1, nWatch := -1
 
    /* dest = full 5000-row table, freshly opened SHARED */
    IF cRDD == "ADSCDX"
@@ -240,6 +248,9 @@ STATIC PROCEDURE CaseRLockWall( cRDD, hConn, cCase )
       dbUseArea( .T., cRDD, s_cWork + "/c7dest.dbf", cAlias, .T., .F. )
    ENDIF
 
+   IF ! Empty( s_cWatch )
+      WatchBegin( cRDD, "c7dest.dbf" )
+   ENDIF
    nT0 := Seconds()
    SELECT ( cAlias )
    BEGIN SEQUENCE WITH {| e | Break( e ) }
@@ -266,8 +277,12 @@ STATIC PROCEDURE CaseRLockWall( cRDD, hConn, cCase )
       nEl += 86400
    ENDIF
 
+   ( cAlias )->( dbCommit() )
+   IF ! Empty( s_cWatch )
+      nWatch := WatchEnd()
+   ENDIF
    nLeaked := LeakedLocks( cRDD, cAlias, RecCount() )
-   Emit( cCase, cRDD, "SHARED", lOk, nDone, cErr, nGen, nSub, nAE, nEl, nLeaked, -1 )
+   Emit( cCase, cRDD, "SHARED", lOk, nDone, cErr, nGen, nSub, nAE, nEl, nLeaked, nWatch )
    ( cAlias )->( dbUnlockAll() )
    ( cAlias )->( dbCloseArea() )
    RETURN
@@ -336,7 +351,7 @@ STATIC PROCEDURE RunC4( aStruct )
    BEGIN SEQUENCE WITH {| e | Break( e ) }
       SELECT C4A
       /* __dbApp( file, fields, for, while, next, rec, rest, rdd, conn, cp ) */
-      __dbApp( "srcmain.dbf", NIL, NIL, NIL, NIL, NIL, .F., "ADSCDX", hConn )
+      __dbApp( s_cData + "/srcmain.dbf", NIL, NIL, NIL, NIL, NIL, .F., "ADSCDX", hConn )
    RECOVER USING oErr
       lOk := .F.
       cErr := oErr:description
@@ -361,7 +376,7 @@ STATIC PROCEDURE RunC4( aStruct )
    nT0 := Seconds()
    BEGIN SEQUENCE WITH {| e | Break( e ) }
       SELECT C4B
-      __dbApp( "srcmain.dbf", NIL, NIL, NIL, NIL, NIL, .F., "ADSCDX", hConn )
+      __dbApp( s_cData + "/srcmain.dbf", NIL, NIL, NIL, NIL, NIL, .F., "ADSCDX", hConn )
    RECOVER USING oErr
       lOk := .F.
       cErr := oErr:description
@@ -403,8 +418,22 @@ STATIC PROCEDURE FreshDest( cRDD, hConn, cName, cAlias, lShared )
    ENDIF
    RETURN
 
+STATIC PROCEDURE WatchBegin( cRDD, cName )
+   LOCAL cMarkR := s_cWork + "/watch.ready", cMarkD := s_cWork + "/watch.done"
+   LOCAL cMarkO := s_cWork + "/watch.out"
+   FErase( cMarkR ); FErase( cMarkD ); FErase( cMarkO )
+   FWriteStr( cMarkR, cRDD + "|" + DestPath( cRDD, cName ) + "|" + ;
+              s_cUri + "|" + cMarkD + "|" + cMarkO )
+   __Run( s_cWatch + " " + cMarkR + " >/dev/null 2>&1 &" )
+   hb_idleSleep( 1.5 )
+   RETURN
+
+STATIC FUNCTION WatchEnd()
+   FWriteStr( s_cWork + "/watch.done", "done" )
+   RETURN WatchWait( s_cWork + "/watch.out", 60 )
+
 STATIC FUNCTION DestPath( cRDD, cName )
-   RETURN IIf( cRDD == "ADSCDX", cName, s_cWork + "/" + cName )
+   RETURN IIf( cRDD == "ADSCDX", s_cData + "/" + cName, s_cWork + "/" + cName )
 
 /* count rows still locked after the operation (leak check) */
 STATIC FUNCTION LeakedLocks( cRDD, cAlias, nRecs )

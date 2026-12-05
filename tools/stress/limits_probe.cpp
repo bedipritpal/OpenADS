@@ -110,7 +110,7 @@ static int locks(int port, const std::string& dir, int n) {
         std::printf("LOCKS connect_failed\n");
         return 2;
     }
-    auto t = rc.open_table("big.dbf");
+    auto t = rc.open_table("big.dbf", 1);  // OpenMode::Shared (0 is Read: locks are no-ops)
     if (!t.has_value()) {
         std::printf("LOCKS open_failed error=\"%s\"\n", t.error().message.c_str());
         return 3;

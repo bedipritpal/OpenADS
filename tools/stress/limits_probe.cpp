@@ -88,6 +88,14 @@ static int seedrows(const std::string& dir, int rows) {
         AdsAppendRecord(h);
         AdsSetDouble(h, fid, r);
     }
+    {
+        UNSIGNED8 xn[] = "big.cdx", tag[] = "ID", ex[] = "ID";
+        ADSHANDLE ix = 0;
+        if (AdsCreateIndex(h, xn, tag, ex, nullptr, 0, 0, &ix)) {
+            std::printf("seedrows: index failed\n");
+            return 4;
+        }
+    }
     AdsCloseTable(h);
     AdsDisconnect(c);
     std::printf("seeded big.dbf with %d rows in %s\n", rows, dir.c_str());
@@ -108,6 +116,13 @@ static int locks(int port, const std::string& dir, int n) {
         return 3;
     }
     const auto id = t.value().id;
+    // Opening the index makes the server bind its ABI table twin, which is the
+    // path production apps (tables with CDX) take for record locks.
+    auto ix = rc.open_index(id, "big.cdx");
+    if (!ix.has_value() || ix.value().empty()) {
+        std::printf("LOCKS index_open_failed\n");
+        return 4;
+    }
     int granted = 0, refused = 0;
     int first_refused = 0;
     std::string first_error;

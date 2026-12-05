@@ -1,0 +1,504 @@
+name: "auth-10976pp (kit 002 - auth_user live reload + malformed-entry skip, 1.09.76++ test kit)"
+
+on:
+  push:
+    branches:
+      - test/10976pp-auth
+    paths:
+      - .github/workflows/auth-10976pp.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: auth-10976pp
+  cancel-in-progress: false
+
+env:
+  KIT_TAG: oa-10976-pp-002-auth-01
+  KIT_ZIP: oa-10976-pp-002-auth-01-pritpal
+
+jobs:
+  linux-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Ninja
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build
+
+      - name: Configure
+        run: cmake --preset ninja-clang -DOPENADS_WARNINGS_AS_ERRORS=OFF
+
+      - name: Build unit tests, server and load probe
+        run: cmake --build build/ninja-clang --config Release --target openads_unit_tests openads_serverd openads_limits_probe -j4
+
+      - name: ini unit tests for the new keys (blocking)
+        run: |
+          set -euxo pipefail
+          UT=$(find build/ninja-clang -name openads_unit_tests -type f | head -1)
+          "$UT" -tc='parse_ini*'
+
+      - name: Seed 500 tables with CDX indexes
+        run: |
+          set -euxo pipefail
+          LP=$(find build/ninja-clang -name openads_limits_probe -type f | head -1)
+          mkdir -p /tmp/data500
+          "$LP" seed /tmp/data500 500
+          ls /tmp/data500 | wc -l
+
+      - name: Session table cap behaviour (blocking)
+        run: |
+          set -uo pipefail
+          SD=$(realpath $(find build/ninja-clang -name openads_serverd -type f | head -1))
+          LP=$(realpath $(find build/ninja-clang -name openads_limits_probe -type f | head -1))
+          ulimit -n 65536
+          run_case() {
+            name="$1"; port="$2"; keyline="$3"; ntab="$4"
+            printf 'host = 127.0.0.1\nport = %s\ndata = /tmp/data500\n%s\n' "$port" "$keyline" > /tmp/case-$name.ini
+            "$SD" --config /tmp/case-$name.ini > /tmp/case-$name.log 2>&1 &
+            pid=$!
+            for i in $(seq 1 30); do ss -ltn | grep -q ":$port " && break; sleep 1; done
+            "$LP" run "$port" /tmp/data500 "$ntab" 1 0 | tee /tmp/case-$name.out
+            kill $pid 2>/dev/null; wait $pid 2>/dev/null
+          }
+          fail=0
+          run_case lim256 17401 'session_table_limit = 256' 300
+          grep -q 'opened=256 refused=44 ' /tmp/case-lim256.out || { echo 'FAIL lim256'; fail=1; }
+          run_case lim300 17402 'session_table_limit = 300' 500
+          grep -q 'opened=300 refused=200 ' /tmp/case-lim300.out || { echo 'FAIL lim300'; fail=1; }
+          run_case unlimited_zero 17403 'session_table_limit = 0' 500
+          grep -q 'opened=500 refused=0 ' /tmp/case-unlimited_zero.out || { echo 'FAIL unlimited_zero'; fail=1; }
+          run_case default 17404 '' 500
+          grep -q 'opened=500 refused=0 ' /tmp/case-default.out || { echo 'FAIL default'; fail=1; }
+          printf 'host = 127.0.0.1\nport = 17405\ndata = /tmp/data500\nsession_table_limit = many\n' > /tmp/case-bad.ini
+          if timeout 15 "$SD" --config /tmp/case-bad.ini > /tmp/case-bad.log 2>&1; then echo 'FAIL bad value accepted'; fail=1; fi
+          grep -q 'invalid or unreadable configuration' /tmp/case-bad.log || { echo 'FAIL no config error for bad value'; fail=1; }
+          exit $fail
+
+      - name: Remote record-lock wall on one table handle (blocking)
+        run: |
+          set -uo pipefail
+          SD=$(realpath $(find build/ninja-clang -name openads_serverd -type f | head -1))
+          LP=$(realpath $(find build/ninja-clang -name openads_limits_probe -type f | head -1))
+          mkdir -p /tmp/datalock
+          "$LP" seedrows /tmp/datalock 10000
+          run_lock() {
+            name="$1"; port="$2"; keyline="$3"
+            printf 'host = 127.0.0.1\nport = %s\ndata = /tmp/datalock\n%s\n' "$port" "$keyline" > /tmp/lock-$name.ini
+            "$SD" --config /tmp/lock-$name.ini > /tmp/lock-$name.log 2>&1 &
+            pid=$!
+            for i in $(seq 1 30); do ss -ltn | grep -q ":$port " && break; sleep 1; done
+            "$LP" locks "$port" /tmp/datalock 10000 | tee /tmp/lock-$name.out
+            kill $pid 2>/dev/null; wait $pid 2>/dev/null
+          }
+          # Over the wire the server reports the refusal as AE_ACCESS_DENIED (7079)
+          # with the generic message "Lock: failed"; the engine text stays server-side.
+          fail=0
+          run_lock default 17421 ''
+          grep -q 'attempted=10000 granted=10000 refused=0 ' /tmp/lock-default.out || { echo 'FAIL default: 10,000 locks not all granted'; fail=1; }
+          run_lock zero 17422 'table_record_lock_limit = 0'
+          grep -q 'granted=10000 refused=0 ' /tmp/lock-zero.out || { echo 'FAIL zero'; fail=1; }
+          run_lock lim4096 17423 'table_record_lock_limit = 4096'
+          grep -q 'granted=4096 refused=3 first_refused_recno=4097 first_code=7079 ' /tmp/lock-lim4096.out || { echo 'FAIL lim4096'; fail=1; }
+          printf 'host = 127.0.0.1\nport = 17424\ndata = /tmp/datalock\ntable_record_lock_limit = many\n' > /tmp/lock-bad.ini
+          if timeout 15 "$SD" --config /tmp/lock-bad.ini > /tmp/lock-bad.log 2>&1; then echo 'FAIL bad value accepted'; fail=1; fi
+          grep -q 'invalid or unreadable configuration' /tmp/lock-bad.log || { echo 'FAIL no config error for bad value'; fail=1; }
+          exit $fail
+
+      - name: 15 instances x 500 tables with indexes, mixed load (reported, not blocking)
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          SD=$(realpath $(find build/ninja-clang -name openads_serverd -type f | head -1))
+          LP=$(realpath $(find build/ninja-clang -name openads_limits_probe -type f | head -1))
+          ulimit -n 65536
+          printf 'host = 127.0.0.1\nport = 17410\ndata = /tmp/data500\n' > /tmp/load.ini
+          "$SD" --config /tmp/load.ini > /tmp/load-server.log 2>&1 &
+          pid=$!
+          for i in $(seq 1 30); do ss -ltn | grep -q ":17410 " && break; sleep 1; done
+          echo "before: $(grep -E 'VmRSS|Threads' /proc/$pid/status | tr '\n' ' ') fds=$(ls /proc/$pid/fd | wc -l)"
+          ( while kill -0 $pid 2>/dev/null; do
+              echo "$(date +%T) $(grep -E 'VmRSS' /proc/$pid/status | tr -s ' ' | tr '\n' ' ') $(grep Threads /proc/$pid/status | tr -s ' ' | tr '\n' ' ') fds=$(ls /proc/$pid/fd 2>/dev/null | wc -l) conns=$(ss -tn state established '( sport = :17410 )' | tail -n +2 | wc -l)"
+              sleep 2
+            done > /tmp/load-samples.txt ) &
+          sampler=$!
+          "$LP" run 17410 /tmp/data500 500 15 20 | tee /tmp/load.out
+          echo "after: $(grep -E 'VmRSS|Threads|VmHWM' /proc/$pid/status | tr '\n' ' ') fds=$(ls /proc/$pid/fd | wc -l)"
+          echo "--- samples (peak rows by fds):"; sort -t= -k2 -n /tmp/load-samples.txt | tail -3
+          echo "--- server log tail:"; tail -5 /tmp/load-server.log
+          kill $pid 2>/dev/null; wait $pid 2>/dev/null; kill $sampler 2>/dev/null
+          grep -q 'refused=0 ' /tmp/load.out && grep -q 'conn_fail=0' /tmp/load.out && grep -q 'churn_fail=0' /tmp/load.out
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: auth-linux-logs
+          path: |
+            /tmp/case-*.out
+            /tmp/case-*.log
+            /tmp/load.out
+            /tmp/load-samples.txt
+            /tmp/load-server.log
+            /tmp/lock-*.out
+            /tmp/lock-*.log
+
+  auth-reload:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Ninja
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build
+
+      # auth:// reload probe needs the server-side Harbour UDF lane (.hrb
+      # module). SDK bootstrap mirrors release.yml's Linux leg, same as
+      # ci-review 185b7616.
+      - name: Cache Harbour SDK (Linux, TLS+UDF lane)
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/harbour-udf
+          key: harbour-udf-linux-4ec2e154ed92757418bc30af571ab90240ab3209-v1
+
+      - name: Provision Harbour SDK (Linux, TLS+UDF lane)
+        shell: bash
+        env:
+          HARBOUR_REF: 4ec2e154ed92757418bc30af571ab90240ab3209
+        run: |
+          set -e
+          HB="$RUNNER_TEMP/harbour-udf"
+          if [ -f "$HB/install/include/hbvm.h" ] && \
+             [ -n "$(find "$HB/install" -name 'libhbvmmt.a' 2>/dev/null | head -1)" ] && \
+             [ -n "$(find "$HB/install" -name harbour -type f 2>/dev/null | head -1)" ]; then
+            echo "Harbour SDK cached at $HB/install"
+          else
+          sudo apt-get update
+          sudo apt-get install -y build-essential libncurses-dev libx11-dev
+          rm -rf "$HB"
+          mkdir -p "$HB"
+          git clone --depth 1 --branch master https://github.com/harbour/core.git "$HB/src"
+          git -C "$HB/src" fetch --depth 1 origin "$HARBOUR_REF"
+          git -C "$HB/src" checkout "$HARBOUR_REF"
+          cd "$HB/src"
+          make -j"$(nproc)" install HB_INSTALL_PREFIX="$HB/install" HB_BUILD_3RDEXT=no
+          fi
+          HB_INC="$(dirname "$(find "$HB/install" -name hbvm.h | head -1)")"
+          HB_LIBDIR="$(dirname "$(find "$HB/install" -name 'libhbvmmt.a' | head -1)")"
+          HB_CC="$(find "$HB/install" -name harbour -type f -executable | head -1)"
+          if [ -z "$HB_INC" ] || [ -z "$HB_LIBDIR" ] || [ -z "$HB_CC" ]; then
+            echo "::error::Harbour SDK layout unexpected"
+            find "$HB/install" -maxdepth 4 | sort | head -80
+            exit 1
+          fi
+          {
+            echo "HARBOUR_INCLUDE_DIR=$HB_INC"
+            echo "HARBOUR_LIB_DIR=$HB_LIBDIR"
+            echo "HARBOUR_COMPILER=$HB_CC"
+          } >> "$GITHUB_ENV"
+
+      - name: Configure (TLS + Harbour UDF so the reload probe builds)
+        shell: bash
+        run: |
+          cmake --preset ninja-clang -DOPENADS_WARNINGS_AS_ERRORS=OFF \
+            -DOPENADS_WITH_TLS=ON \
+            -DOPENADS_WITH_HARBOUR_UDF=ON \
+            -DHARBOUR_INCLUDE_DIR="$HARBOUR_INCLUDE_DIR" \
+            -DHARBOUR_LIB_DIR="$HARBOUR_LIB_DIR" \
+            -DHARBOUR_COMPILER="$HARBOUR_COMPILER"
+
+      - name: Build unit tests, server, auth worker and reload probe
+        run: cmake --build build/ninja-clang --config Release --target openads_unit_tests openads_serverd openads_auth_worker auth_reload_probe -j4
+
+      - name: auth_user reloader unit tests (blocking)
+        run: |
+          set -euxo pipefail
+          UT=$(find build/ninja-clang -name openads_unit_tests -type f | head -1)
+          "$UT" -tc='auth_user reloader*'
+
+      - name: credential reload server tests, incl. flood stress (blocking)
+        run: |
+          set -euxo pipefail
+          UT=$(find build/ninja-clang -name openads_unit_tests -type f | head -1)
+          "$UT" -tc='credential reload*'
+
+      - name: Assert auth:// reload probe is scheduled, then run it over TLS (blocking)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          test -x build/ninja-clang/tools/serverd/auth_reload_probe
+          test -f build/ninja-clang/tools/serverd/auth-reload-test-only.hrb
+          ctest --test-dir build/ninja-clang -N -R '^auth_reload_v1$' | grep -q 'auth_reload_v1'
+          ctest --test-dir build/ninja-clang --output-on-failure -R '^auth_reload_v1$'
+
+  win-kit:
+    runs-on: windows-2022
+    timeout-minutes: 150
+    needs: [linux-tests, auth-reload]
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download pinned winlibs GCC 10.2 x86_64 (the mtfix88 / tc88 toolchain, asset 32966472)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $headers=@{Accept='application/octet-stream';Authorization="Bearer $env:GH_TOKEN"}
+          Invoke-WebRequest -Headers $headers 'https://api.github.com/repos/brechtsanders/winlibs_mingw/releases/assets/32966472' -OutFile "$env:RUNNER_TEMP/winlibs.7z"
+          if((Get-FileHash "$env:RUNNER_TEMP/winlibs.7z" -Algorithm SHA256).Hash.ToLower() -ne '1e525afc8a3362a1054d7a9a44c8f496a7a652b224b79dbf4b6e5ca8c1012b74'){throw 'Winlibs hash mismatch'}
+          & 7z x "$env:RUNNER_TEMP/winlibs.7z" "-o$env:RUNNER_TEMP/winlibs64" -y
+
+      - name: Build Harbour 694428e1 (shipped-76 Harbour + rddads patch) with GCC 10.2
+        shell: bash
+        run: |
+          set -euxo pipefail
+          export PATH="$(cygpath -u "$RUNNER_TEMP/winlibs64/mingw64/bin"):$PATH"
+          test "$(gcc -dumpversion)" = 10.2.0
+          test "$(gcc -dumpmachine)" = x86_64-w64-mingw32
+          mkdir "$RUNNER_TEMP/harbour-server"
+          git -C "$RUNNER_TEMP/harbour-server" init -q
+          git -C "$RUNNER_TEMP/harbour-server" fetch -q --depth 1 https://github.com/harbour/core.git 694428e1c12f726675b19324d62167fa77d68185
+          git -C "$RUNNER_TEMP/harbour-server" checkout -q --detach FETCH_HEAD
+          git -C "$RUNNER_TEMP/harbour-server" apply --check "$GITHUB_WORKSPACE/patches/harbour/rddads-pending-fields.patch"
+          git -C "$RUNNER_TEMP/harbour-server" apply "$GITHUB_WORKSPACE/patches/harbour/rddads-pending-fields.patch"
+          export HB_PLATFORM=win HB_COMPILER=mingw64 HB_BUILD_CONTRIBS=no HB_BUILD_DYN=no HB_BUILD_3RDEXT=no
+          mingw32-make -C "$RUNNER_TEMP/harbour-server" -j2
+
+      - name: Build the server pair (same recipe as the tc88 pair)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          export PATH="$(cygpath -u "$RUNNER_TEMP/winlibs64/mingw64/bin"):$PATH"
+          HB="$(cygpath -m "$RUNNER_TEMP/harbour-server")"
+          cmake -S . -B build-auth -G Ninja \
+            -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS=-D_WIN32_WINNT=0x0600 -DCMAKE_CXX_FLAGS=-D_WIN32_WINNT=0x0600 \
+            -DCMAKE_SHARED_LINKER_FLAGS="-static -static-libgcc -static-libstdc++" \
+            -DOPENADS_BUILD_TESTS=OFF \
+            -DOPENADS_WITH_HTTP=OFF \
+            -DOPENADS_WITH_TLS=ON \
+            -DOPENADS_VERSION_FORCE=1.09.76-tc88-auth-test \
+            -DOPENADS_WITH_HARBOUR_UDF=ON \
+            -DHARBOUR_COMPILER="$HB/bin/win/mingw64/harbour.exe" \
+            -DHARBOUR_INCLUDE_DIR="$HB/include" \
+            -DHARBOUR_LIB_DIR="$HB/lib/win/mingw64" \
+            -DOPENADS_HARBOUR_LIBS="hbvmmt;hbrtl;hbmacro;hbpcre;hblang;hbcpage;hbrdd;rddfpt;rddntx;hbsix;hbcommon" \
+            -DOPENADS_WARNINGS_AS_ERRORS=OFF
+          cmake --build build-auth --target openads_serverd openads_auth_worker -j2
+          mkdir -p output
+          cp build-auth/tools/serverd/openads_serverd.exe build-auth/tools/serverd/openads_auth_worker.exe output/
+          for f in output/openads_serverd.exe output/openads_auth_worker.exe; do
+            objdump -f "$f" | tee -a output/pe-check.txt
+            objdump -f "$f" | grep -q 'pei-x86-64'
+          done
+          output/openads_serverd.exe --help > output/serverd-help.txt 2>&1 || true
+          grep -i 'session_table_limit' output/serverd-help.txt
+
+      - name: Smoke the ini keys on Windows (valid starts, bad value is refused)
+        shell: bash
+        run: |
+          set -uxo pipefail
+          mkdir -p smoke/data
+          printf 'host = 127.0.0.1\nport = 16311\ndata = smoke/data\nsession_table_limit = 0\nsession_record_lock_limit = 0\ntable_record_lock_limit = 0\nsession_file_limit = 32\nmax_sessions = 0\n' > smoke/ok.ini
+          output/openads_serverd.exe --config smoke/ok.ini > smoke/ok.log 2>&1 &
+          SRV=$!
+          up=0
+          for i in $(seq 1 30); do
+            netstat -ano | grep LISTENING | grep -q ':16311 ' && { up=1; break; }
+            sleep 1
+          done
+          kill $SRV 2>/dev/null || true
+          cat smoke/ok.log || true
+          test "$up" = 1
+          for key in session_table_limit session_record_lock_limit table_record_lock_limit session_file_limit; do
+            printf 'host = 127.0.0.1\nport = 16312\ndata = smoke/data\n%s = many\n' "$key" > smoke/bad.ini
+            if timeout 15 output/openads_serverd.exe --config smoke/bad.ini > smoke/bad.log 2>&1; then echo "bad $key accepted"; exit 1; fi
+            grep -q 'invalid or unreadable configuration' smoke/bad.log
+          done
+
+          # kit 002: a malformed auth_user line is ignored, never fatal;
+          # the server must still start with the valid user alongside it.
+          printf 'host = 127.0.0.1\nport = 16313\ndata = smoke/data\nauth_user = alice:pw1\nauth_user = justaname\nauth_user = bob:\n' > smoke/auth.ini
+          output/openads_serverd.exe --config smoke/auth.ini > smoke/auth.log 2>&1 &
+          SRV=$!
+          up=0
+          for i in $(seq 1 30); do
+            netstat -ano | grep LISTENING | grep -q ':16313 ' && { up=1; break; }
+            sleep 1
+          done
+          kill $SRV 2>/dev/null || true
+          cat smoke/auth.log || true
+          test "$up" = 1
+
+      - name: Package the kit (bin / other / install, pritpal layout)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          K=oa-10976-pp-002-auth-01
+          rm -rf kit-out; mkdir -p "kit-out/$K/bin" "kit-out/$K/other" "kit-out/$K/install"
+          cp output/openads_serverd.exe output/openads_auth_worker.exe "kit-out/$K/bin/"
+          echo "$GITHUB_SHA" > "kit-out/$K/other/source-commit.txt"
+          cat > "kit-out/$K/other/openads.ini.sample" <<'EOT'
+          ##
+          #
+          # Every per-session limit below is optional. Default shown. 0 = unlimited.
+          #
+          host                      = 0.0.0.0
+          port                      = 6262
+          data                      = C:/OpenADS-Data/
+          enableFileFunc            = 1
+          legacy_paths              = 1
+          max_sessions              = 0
+          backlog                   = 512
+          session_table_limit       = 0
+          session_record_lock_limit = 0
+          table_record_lock_limit   = 0
+          session_file_limit        = 32
+          auth_user                 = user:pass
+          #
+          # auth_user lines are re-read live: add, remove or change a password
+          # without a service restart (new logins only; connected users stay).
+          # A malformed auth_user line is ignored, never fatal. A save that
+          # leaves no valid auth_user keeps the previous list. Every other key
+          # still needs a service restart.
+          #
+          ##
+          EOT
+          sed -i 's/^          //' "kit-out/$K/other/openads.ini.sample"
+          cat > "kit-out/$K/install/install.me" <<'EOT'
+          OpenADS kit 002 oa-10976-pp-002-auth-01 - server pair (Windows x64)
+
+          What it is: kit 001 (oa-10976-pp-001-lock-01) plus auth_user live reload.
+          Only openads_serverd.exe and openads_auth_worker.exe change. Client, ini,
+          .hrb and data are not touched.
+
+          New in this kit:
+          - auth_user edits in openads.ini are picked up without a service restart:
+            added users, removed users and password changes apply to new logins
+            within a few seconds. Connected sessions are never dropped.
+          - A bad edit never hurts: a file that does not parse, or a save that
+            leaves no valid auth_user line, keeps the last valid list.
+            Authentication is never switched off by an edit.
+          - A malformed auth_user line (no colon, empty user, empty password) is
+            ignored, not fatal. Fix the line to restore that account.
+          - Every other ini key still needs a service restart.
+          - The kit 001 limit keys are unchanged: session_table_limit,
+            session_record_lock_limit, table_record_lock_limit, session_file_limit,
+            max_sessions. See other\openads.ini.sample.
+
+          Install on a box already in the openads-server layout:
+            1. Unzip so the folder lands as C:\openads-server\kits\oa-10976-pp-002-auth-01
+            2. Admin Command Prompt:
+                 C:\openads-server\install\openads.cmd upgrade oa-10976-pp-002-auth-01
+            Rollback: C:\openads-server\install\openads.cmd rollback
+
+          Or swap by hand (legacy, as in kit 001):
+            powershell -ExecutionPolicy Bypass -File .\swap-limits.ps1
+            powershell -ExecutionPolicy Bypass -File .\rollback-tc88.ps1
+          Connected sessions drop for a few seconds while the service restarts.
+          EOT
+          sed -i 's/^          //' "kit-out/$K/install/install.me"
+          cat > "kit-out/$K/install/swap-limits.ps1" <<'EOT'
+          #requires -RunAsAdministrator
+          $ErrorActionPreference = 'Stop'
+          $kitBin = Join-Path (Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)) 'bin'
+          $services = Get-CimInstance Win32_Service | Where-Object { $_.PathName -match 'openads_serverd' }
+          if (-not $services) { throw 'No Windows service with openads_serverd.exe found. Nothing changed.' }
+          foreach ($s in $services) {
+            if ($s.PathName -match '^"([^"]+)"') { $exe = $Matches[1] } else { $exe = ($s.PathName -split ' ')[0] }
+            $dir = Split-Path -Parent $exe
+            $worker = Join-Path $dir 'openads_auth_worker.exe'
+            Write-Host "Service $($s.Name): $exe"
+            if (-not (Test-Path $worker)) { throw "openads_auth_worker.exe not found next to $exe" }
+            if ((Test-Path (Join-Path $dir 'openads_serverd.tc88.exe')) -or (Test-Path (Join-Path $dir 'openads_auth_worker.tc88.exe'))) { throw "A .tc88 backup already exists in $dir. Not overwriting it. Run rollback-tc88.ps1 first or move the backup." }
+            Stop-Service $s.Name -Force
+            Copy-Item $exe (Join-Path $dir 'openads_serverd.tc88.exe') -Force
+            Copy-Item $worker (Join-Path $dir 'openads_auth_worker.tc88.exe') -Force
+            Copy-Item (Join-Path $kitBin 'openads_serverd.exe') $exe -Force
+            Copy-Item (Join-Path $kitBin 'openads_auth_worker.exe') $worker -Force
+            Start-Service $s.Name
+            Start-Sleep -Seconds 2
+            if ((Get-Service $s.Name).Status -ne 'Running') { throw "Service $($s.Name) failed to start. Run rollback-tc88.ps1" }
+            Write-Host '  -> restarted on the limits build'
+          }
+          Write-Host 'Done. Rollback: powershell -ExecutionPolicy Bypass -File .\rollback-tc88.ps1'
+          EOT
+          sed -i 's/^          //' "kit-out/$K/install/swap-limits.ps1"
+          cat > "kit-out/$K/install/rollback-tc88.ps1" <<'EOT'
+          #requires -RunAsAdministrator
+          $ErrorActionPreference = 'Stop'
+          $services = Get-CimInstance Win32_Service | Where-Object { $_.PathName -match 'openads_serverd' }
+          if (-not $services) { throw 'No Windows service with openads_serverd.exe found.' }
+          foreach ($s in $services) {
+            if ($s.PathName -match '^"([^"]+)"') { $exe = $Matches[1] } else { $exe = ($s.PathName -split ' ')[0] }
+            $dir = Split-Path -Parent $exe
+            $worker = Join-Path $dir 'openads_auth_worker.exe'
+            $oldExe = Join-Path $dir 'openads_serverd.tc88.exe'
+            $oldWrk = Join-Path $dir 'openads_auth_worker.tc88.exe'
+            Write-Host "Service $($s.Name): rolling back to the previous pair"
+            if (-not (Test-Path $oldExe) -or -not (Test-Path $oldWrk)) { throw "Backup pair not found in $dir - cannot roll back automatically." }
+            Stop-Service $s.Name -Force
+            Copy-Item $oldExe $exe -Force
+            Copy-Item $oldWrk $worker -Force
+            Start-Service $s.Name
+            Start-Sleep -Seconds 2
+            if ((Get-Service $s.Name).Status -ne 'Running') { throw "Service $($s.Name) failed to start after rollback - check the service log." }
+            Write-Host '  -> back on the previous pair'
+          }
+          EOT
+          sed -i 's/^          //' "kit-out/$K/install/rollback-tc88.ps1"
+          (cd "kit-out/$K" && sha256sum bin/* other/* install/* > ../SHA256SUMS.tmp && mv ../SHA256SUMS.tmp other/SHA256SUMS.txt)
+          (cd kit-out && 7z a -tzip -bso0 -bsp0 "../$K-pritpal.zip" "$K")
+          sha256sum "$K-pritpal.zip" | tee "$K-pritpal.zip.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kit-auth
+          path: |
+            oa-10976-pp-002-auth-01-pritpal.zip
+            oa-10976-pp-002-auth-01-pritpal.zip.sha256
+
+      - name: Create prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euxo pipefail
+          cat > RELEASE_NOTES.md <<'NOTES'
+          # OpenADS kit 002 oa-10976-pp-002-auth-01 (for Pritpal)
+          Pritpal Bedi
+
+          Test kit, not a release. Windows x64 server pair only (openads_serverd.exe,
+          openads_auth_worker.exe), built from release-1.09.76 source with the tc88
+          toolchain recipe. Kit 001 (oa-10976-pp-001-lock-01, ini limits) plus
+          auth_user live reload:
+
+          - openads.ini auth_user edits apply live (add, remove, password change),
+            no service restart. New logins only; connected users stay connected.
+          - A bad edit keeps the last valid credential list; a save with no valid
+            auth_user never disables authentication.
+          - A malformed auth_user line is skipped, not fatal to startup.
+          - All other ini keys still need a restart. The kit 001 limit keys
+            (session_table_limit, session_record_lock_limit, table_record_lock_limit,
+            session_file_limit, max_sessions) are unchanged, defaults as in kit 001.
+
+          CI on this commit: every kit 001 check (ini unit tests, session cap cases,
+          10,000-lock wall at 4096, 15 instances x 500 tables mixed load) plus the
+          reload proofs: auth_user reloader unit tests (apply add/change,
+          keep-last-good on a bad save, empty-list reject, malformed skip, CLI
+          precedence), credential-reload server tests (swap lands, additions,
+          removals and password changes hit the next login, continuous-login-flood
+          stress) and the over-the-wire auth_reload_v1 TLS probe. The Windows pair
+          is smoke-tested for ini parsing and malformed-skip startup only.
+
+          Zip: one folder oa-10976-pp-002-auth-01 with bin/, other/, install/.
+          Unzip into openads-server\kits\ and run
+          openads-server\install\openads.cmd upgrade oa-10976-pp-002-auth-01.
+          NOTES
+          sed -i 's/^          //' RELEASE_NOTES.md
+          gh release create -R bedipritpal/OpenADS "$KIT_TAG" oa-10976-pp-002-auth-01-pritpal.zip oa-10976-pp-002-auth-01-pritpal.zip.sha256 --target "$GITHUB_SHA" --prerelease --latest=false --title "OpenADS kit 002 oa-10976-pp-002-auth-01 (for Pritpal)" --notes-file RELEASE_NOTES.md
+          gh release view -R bedipritpal/OpenADS "$KIT_TAG" --json tagName,isPrerelease,url,assets

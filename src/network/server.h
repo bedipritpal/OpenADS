@@ -11,13 +11,16 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace openads::network {
@@ -119,6 +122,42 @@ public:
     void add_credential(const std::string& user,
                         const std::string& password);
     bool require_auth() const noexcept;
+    // Login verification used by every login path (plain TCP Connect,
+    // the auth:// CompleteAuth internal Connect, management login).
+    // Passes the writer-waiting gate below, then verifies under
+    // creds_mu_, so a credential reload cannot be starved by a login
+    // flood and a login always sees one complete credential map.
+    bool verify_login(const std::string& user,
+                      const std::string& password);
+    // Credential lookup used by tests: same gate + verify as the login
+    // paths. True when `user` exists and `password` verifies against the
+    // stored salted verifier.
+    bool validate_credential(const std::string& user,
+                             const std::string& password);
+
+    // auth_user hot reload (serverd openads.ini). A reload source returns
+    // true and fills `out` with the COMPLETE replacement credential list
+    // (plaintext user/password pairs, already merged in startup
+    // precedence order) when a changed, fully valid source was read;
+    // it returns false for "no change" and for every failure, in which
+    // case the current map is kept (keep-last-good). The source performs
+    // its own change detection, produces no log output, and never throws.
+    using CredentialReloadFn =
+        std::function<bool(std::vector<std::pair<std::string, std::string>>& out)>;
+    // Arm the reload source. `interval_seconds` bounds how often the
+    // source is consulted across all login paths (0 = check every call).
+    void set_credential_reload(CredentialReloadFn fn,
+                               std::uint32_t interval_seconds);
+    // Called by login paths before consulting creds_. Interval-gated and
+    // serialized via try-lock: at most one reload runs at a time and
+    // concurrent logins never wait on it. The ONE call that wins the
+    // gate after an actual change performs bounded synchronous work
+    // (file read of a capped size plus one PBKDF2 hash per listed user)
+    // before its own credential check proceeds. On success the whole
+    // credential map is swapped atomically under creds_mu_ after hashing
+    // outside the lock, so a login in progress completes with the map
+    // it started with and existing sessions are never affected.
+    void maybe_reload_credentials();
     // Reconnect-resistant login throttling. No sleeps on reactor workers.
     bool login_allowed(const std::string& ip, const std::string& user);
     void login_failed(const std::string& ip, const std::string& user,
@@ -308,6 +347,24 @@ private:
     // M12.9 — credential map (user -> salted PBKDF2 verifier). Protected by creds_mu_
     // because add_credential() may run while sessions authenticate.
     mutable std::mutex                           creds_mu_;
+    // auth_user hot reload: source plus its gate. reload_mu_ serializes
+    // reload attempts (try-lock, never blocking a login);
+    // last_reload_check_ implements the interval gate.
+    CredentialReloadFn                           cred_reload_fn_;
+    std::mutex                                   reload_mu_;
+    std::chrono::steady_clock::time_point        last_reload_check_{};
+    bool                                         have_last_reload_check_ = false;
+    std::uint32_t                                reload_interval_seconds_ = 0;
+    // Writer-waiting gate: a login checks writer_waiting_ under
+    // gate_mu_ and acquires creds_mu_ while still holding gate_mu_, so
+    // the check and the acquisition are one atomic step. The flag is
+    // atomic because the swap stores it BEFORE taking any lock: the
+    // next login through the gate then waits on gate_cv_ instead of
+    // racing the writer for creds_mu_, so a credential change lands
+    // even under a continuous login flood.
+    std::mutex                                   gate_mu_;
+    std::condition_variable                      gate_cv_;
+    std::atomic<bool>                            writer_waiting_{false};
     struct LoginAttempts {
         std::uint32_t failures = 0;
         std::chrono::steady_clock::time_point retry_at{};

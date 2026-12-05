@@ -27,7 +27,10 @@ add_executable(openads_unit_tests
     unit/util_span_test.cpp
     unit/util_log_test.cpp
     unit/serverd_config_ini_test.cpp
+    unit/serverd_auth_reload_test.cpp
+    unit/network_server_reload_test.cpp
     ${CMAKE_SOURCE_DIR}/tools/serverd/config_ini.cpp
+    ${CMAKE_SOURCE_DIR}/tools/serverd/auth_reload.cpp
     unit/platform_file_test.cpp
     unit/platform_lock_test.cpp
     unit/file_jail_test.cpp
@@ -667,3 +670,12 @@ target_include_directories(openads_fs_lock85_probe PRIVATE ${PROJECT_SOURCE_DIR}
 add_dependencies(openads_unit_tests openads_fs_lock85_probe)
 add_test(NAME fs_lock85_process COMMAND openads_fs_lock85_probe)
 set_tests_properties(fs_lock85_process PROPERTIES TIMEOUT 20)
+
+# auth:// hot-reload proof, same TLS+UDF lane as the mutual proof.
+if(UNIX AND TARGET auth_reload_probe)
+    add_dependencies(openads_unit_tests auth_reload_probe)
+    add_test(NAME auth_reload_v1 COMMAND auth_reload_probe
+        $<TARGET_FILE:openads_auth_worker>
+        "${CMAKE_BINARY_DIR}/tools/serverd/auth-reload-test-only.hrb")
+    set_tests_properties(auth_reload_v1 PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+endif()

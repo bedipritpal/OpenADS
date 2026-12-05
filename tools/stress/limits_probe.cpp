@@ -126,14 +126,15 @@ static int locks(int port, const std::string& dir, int n) {
     int granted = 0, refused = 0;
     int first_refused = 0;
     std::string first_error;
+    int first_code = 0;
     for (int r = 1; r <= n; ++r) {
         auto l = rc.lock_record(id, static_cast<std::uint32_t>(r));
         if (l.has_value()) { ++granted; continue; }
-        if (refused++ == 0) { first_refused = r; first_error = l.error().message; }
+        if (refused++ == 0) { first_refused = r; first_error = l.error().message; first_code = l.error().code; }
         if (refused >= 3) break;
     }
-    std::printf("LOCKS attempted=%d granted=%d refused=%d first_refused_recno=%d first_error=\"%s\"\n",
-                n, granted, refused, first_refused, first_error.c_str());
+    std::printf("LOCKS attempted=%d granted=%d refused=%d first_refused_recno=%d first_code=%d first_error=\"%s\"\n",
+                n, granted, refused, first_refused, first_code, first_error.c_str());
     return 0;
 }
 

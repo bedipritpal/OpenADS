@@ -94,13 +94,15 @@ jobs:
             "$LP" locks "$port" /tmp/datalock 10000 | tee /tmp/lock-$name.out
             kill $pid 2>/dev/null; wait $pid 2>/dev/null
           }
+          # Over the wire the server reports the refusal as AE_ACCESS_DENIED (7079)
+          # with the generic message "Lock: failed"; the engine text stays server-side.
           fail=0
           run_lock default 17421 ''
           grep -q 'attempted=10000 granted=10000 refused=0 ' /tmp/lock-default.out || { echo 'FAIL default: 10,000 locks not all granted'; fail=1; }
           run_lock zero 17422 'table_record_lock_limit = 0'
           grep -q 'granted=10000 refused=0 ' /tmp/lock-zero.out || { echo 'FAIL zero'; fail=1; }
           run_lock lim4096 17423 'table_record_lock_limit = 4096'
-          grep -q 'granted=4096 refused=3 first_refused_recno=4097 first_error="remote table record-lock limit' /tmp/lock-lim4096.out || { echo 'FAIL lim4096'; fail=1; }
+          grep -q 'granted=4096 refused=3 first_refused_recno=4097 first_code=7079 ' /tmp/lock-lim4096.out || { echo 'FAIL lim4096'; fail=1; }
           printf 'host = 127.0.0.1\nport = 17424\ndata = /tmp/datalock\ntable_record_lock_limit = many\n' > /tmp/lock-bad.ini
           if timeout 15 "$SD" --config /tmp/lock-bad.ini > /tmp/lock-bad.log 2>&1; then echo 'FAIL bad value accepted'; fail=1; fi
           grep -q 'invalid or unreadable configuration' /tmp/lock-bad.log || { echo 'FAIL no config error for bad value'; fail=1; }

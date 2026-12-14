@@ -13835,15 +13835,28 @@ UNSIGNED32 ENTRYPOINT AdsGetRecordCount(ADSHANDLE hTable, UNSIGNED16 bFilterOpti
             // handles index handles via lookup_table_by_index + activate.
             if (t && t->order()) {
                 auto& sc = t->order()->scope();
-                // rddads OrdKeyCount calls AdsGetRecordCount on the order
-                // handle -- must honour SET DELETED ON (exclude deleted
-                // keys) or remote xBrowse allocates ghost rows / hangs.
-                const bool hide_del = !t->show_deleted_records();
+                // OADS-CR-001 E14 is SWITCHABLE (default OFF = DBFCDX
+                // behaviour, Pritpal's rule that ADSCDX matches Harbour
+                // DBFCDX until a divergence is proven and reviewed).
+                // Set OPENADS_E14_KEYCOUNT_INCLUDE_DELETED=1 in the
+                // process that evaluates the count to test the SAP ace32
+                // column: OrdKeyCount counts the index keys in scope and
+                // IGNORES SET DELETED — the walk still skips deleted
+                // rows, the key count does not (DBFCDX excludes them,
+                // reporting 8 where ACE reports 10).
+                static const bool e14_include_deleted = [] {
+                    const char* v =
+                        std::getenv("OPENADS_E14_KEYCOUNT_INCLUDE_DELETED");
+                    return v && *v && std::strcmp(v, "0") != 0;
+                }();
+                const bool hide_del =
+                    !e14_include_deleted && !t->show_deleted_records();
                 std::function<bool(std::uint32_t)> live;
                 const std::function<bool(std::uint32_t)>* live_p = nullptr;
                 if (hide_del) {
-                    // deleted_at() keeps the driver's read-ahead warm and does
-                    // not move the cursor, so there is nothing to restore.
+                    // deleted_at() keeps the driver's read-ahead warm and
+                    // does not move the cursor, so there is nothing to
+                    // restore.
                     live = [t](std::uint32_t rn) {
                         auto del = t->deleted_at(rn);
                         return del && !del.value();
@@ -16122,9 +16135,20 @@ UNSIGNED32 ENTRYPOINT AdsLockTable(ADSHANDLE hTable) {
     Table* t = get_table(hTable);
     if (!t) return fail(openads::AE_INTERNAL_ERROR, "unknown table");
     return lock_with_retry([t]() {
+        const auto held = t->held_record_locks();
         auto r = t->try_lock_table_excl();
-        if (r) openads::mgmt::LockRegistry::instance().add_table_lock(
-            t, t->path());
+        if (r) {
+            auto& reg = openads::mgmt::LockRegistry::instance();
+            // E08 (OPENADS_E08_FLOCK_RELEASES=1, default OFF): drop the
+            // caller's record-lock registry entries too (SAP ace32).
+            static const bool e08_flock_releases = [] {
+                const char* v = std::getenv("OPENADS_E08_FLOCK_RELEASES");
+                return v && *v && std::strcmp(v, "0") != 0;
+            }();
+            if (e08_flock_releases)
+                for (std::uint32_t lrec : held) reg.remove_record_lock(t, lrec);
+            reg.add_table_lock(t, t->path());
+        }
         return r;
     });
 }
@@ -22184,6 +22208,19 @@ static UNSIGNED32 ads_seek_local(ADSHANDLE hIndex,
     auto r = t->seek_key(key, soft, find_last);
     if (!r) return fail(r.error());
     bool found = r.value();
+    // OADS-CR-001 E05 is SWITCHABLE (default OFF = DBFCDX behaviour: the
+    // AdsSeek OUT param keeps the exact-match flag, so a soft landing on
+    // a neighbour reports found=FALSE). Set OPENADS_E05_SOFTSEEK_FOUND=1
+    // in the client process to test the SAP ace32 column: the OUT param
+    // for a SOFT seek reports "positioned on a record" instead
+    // (AdsIsFound keeps the exact flag; rddads' seek-last retry chain
+    // only runs when this reports positioned).
+    static const bool e05_softseek_found = [] {
+        const char* v = std::getenv("OPENADS_E05_SOFTSEEK_FOUND");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    if (e05_softseek_found && soft && !found && t->positioned())
+        found = true;
     if (pbFound != nullptr) *pbFound = found ? 1 : 0;
     snapshot_ri_pks(t);
     apply_relations_for_table(t);
@@ -39794,13 +39831,32 @@ UNSIGNED32 ENTRYPOINT AdsGetKeyNum(ADSHANDLE hObj, UNSIGNED16 usFilterOption,
                 };
                 live_p = &live;
             }
-            *pulKeyNum = cdx->scoped_key_number(sc.top.value_or(""),
-                                                sc.bottom.value_or(""),
-                                                rn, live_p);
+            std::uint32_t kn = cdx->scoped_key_number(sc.top.value_or(""),
+                                                      sc.bottom.value_or(""),
+                                                      rn, live_p);
+            // Descending tag: the cached walk is ascending, so mirror the
+            // position inside the scope (SAP ace32, OADS-CR-001 E02).
+            if (kn != 0 && cdx->descending()) {
+                const std::uint32_t total = cdx->count_scoped_keys(
+                    sc.top.value_or(""), sc.bottom.value_or(""), live_p);
+                kn = total - kn + 1u;
+            }
+            *pulKeyNum = kn;
             return ok();
         }
         std::uint32_t pos = cdx->pos_of_recno_cached(rn);
-        *pulKeyNum = (pos == 0xFFFFFFFFu) ? 0u : (pos + 1u);
+        if (pos == 0xFFFFFFFFu) {
+            *pulKeyNum = 0u;
+        } else if (cdx->descending()) {
+            // Descending tag (SAP ace32, OADS-CR-001 E02): the cached walk
+            // is ascending; the logical key number mirrors it —
+            // rec 3 of 10 in a DESCEND order is key 8, not 3.
+            const std::uint32_t total = static_cast<std::uint32_t>(
+                cdx->ordered_recnos_cached().size());
+            *pulKeyNum = total - pos;
+        } else {
+            *pulKeyNum = pos + 1u;
+        }
         return ok();
     }
     // Non-CDX: legacy O(n) walk (cursor restored).

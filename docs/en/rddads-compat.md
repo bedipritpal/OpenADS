@@ -150,3 +150,32 @@ on `-DOPENADS_TEST_REMOTE=ON`).
   the DBF header up front (matches ACE), so a fresh
   create+open reports today instead of `1900-00-00` until the
   first `DbAppend`.
+
+## Known divergence: Skip on an empty table (OADS-CR-001 E15)
+
+SAP ADS 11.10 (ace32, local) reports **both** `AdsAtBOF` and `AdsAtEOF`
+after `AdsSkip(+1)`, `AdsSkip(-1)` and `AdsSkip(0)` on an empty table.
+Since the E15 engine fix, OpenADS preserves that BOF+EOF phantom at the
+raw ACE API (regression: `tests/empty_skip_compat.py`, local connection,
+synthetic data).
+
+The Harbour rddads layer deliberately keeps reporting the single
+direction flag (`Skip(1)` → EOF only, `Skip(-1)`/`Skip(0)` → BOF only),
+matching Harbour's native DBFCDX/DBFNTX. This is a hard conflict, not an
+oversight: Charles Kwon's OADS-CR-001 measures through rddads, and the
+Harbour rddtst suite — the repo's own conformance target for that layer,
+per `tools/harbour_patch/README.md` — asserts the DBFCDX single-flag
+transition for the very same `USE empty → DBSKIP(±1) → DBSKIP(0)`
+sequence. One layer, one call, two incompatible reference behaviours;
+no implementation satisfies both at the rddads layer. The rddads shim
+never calls `AdsSkip` on an empty table (its not-positioned branch sets
+the flag client-side), so the engine's SAP behaviour and rddtst both
+hold without touching the shim.
+
+Status: ACE-API parity achieved; the report's rddads-layer column
+remains divergent by design. Impact LOW (the report's own rating): the
+only affected pattern is `IF Bof() .AND. Eof()` after an explicit Skip
+on an empty table; the common probes after `USE` and `GoTop` report
+both flags in all three columns. Applications that need the SAP flags
+at the Harbour layer can read them via `AdsAtBOF()`/`AdsAtEOF()`
+directly.

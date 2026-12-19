@@ -19,6 +19,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <utility>
 
@@ -433,9 +434,34 @@ util::Result<void> Table::ensure_writable_() {
     // unrestricted access by definition.
     if (mode_ == OpenMode::Shared && !is_table_locked()) {
         if (recno_locks_.find(recno_) == recno_locks_.end()) {
-            return util::Error{5035, 0,
-                "write failed — record not locked (RLock or FLock required "
-                "in shared mode)", ""};
+            // OADS-CR-001 E06 is SWITCHABLE (default OFF = historical
+            // OpenADS/DBFCDX behaviour, Pritpal's rule that ADSCDX must
+            // match Harbour DBFCDX until a divergence is proven and
+            // reviewed). Set OPENADS_E06_IMPLICIT_WRITE_LOCK=1 in the
+            // process that owns the table (the server for remote tables)
+            // to test the SAP ace32 column: a shared-mode write to an
+            // unlocked current record takes the record lock IMPLICITLY
+            // and keeps it held — AdsGetAllLocks lists the recno
+            // afterwards — instead of failing. (Harbour DBFCDX errors
+            // 1022 there.) A failed acquire means a peer holds the
+            // record: surface the lock conflict, not "not locked".
+            static const bool e06_implicit = [] {
+                const char* v = std::getenv("OPENADS_E06_IMPLICIT_WRITE_LOCK");
+                return v && *v && std::strcmp(v, "0") != 0;
+            }();
+            if (!e06_implicit) {
+                return util::Error{5035, 0,
+                    "write failed — record not locked (RLock or FLock required "
+                    "in shared mode)", ""};
+            }
+            auto h = locks_.try_lock_record_excl(driver_->file(),
+                                                 to_lock_type_(), locking_,
+                                                 recno_);
+            if (!h) {
+                return util::Error{5035, 0,
+                    "write failed — record locked by another user", ""};
+            }
+            recno_locks_.emplace(recno_, std::move(h).value());
         }
     }
     return {};
@@ -610,6 +636,8 @@ void Table::set_recno_sequence(std::vector<std::uint32_t> seq) {
 util::Result<void> Table::goto_top() {
     if (!sql_execution_step())
         return util::Error{7079, 0, "SQL execution budget exceeded", ""};
+    // SAP-ACE: Found() is a seek-only flag; any non-seek movement clears it.
+    last_seek_found_ = false;
     // Settle any pending field edits before leaving the current row
     // (empty-table paths never call load_record_).
     // If the dirty record cannot be flushed (shared mode + no lock),
@@ -718,7 +746,14 @@ util::Result<void> Table::goto_top() {
     }
     if (auto r = load_record_(1); !r) return r.error();
     if (filter_ && state_ == State::Positioned && !filter_(*this)) {
-        return skip(1);
+        auto sk = skip(1);
+        // No record visible under the filter: phantom position reports
+        // BOTH BOF and EOF (SAP reference OADS-CR-001 E13, ace32 column;
+        // DBFCDX agrees), not the plain EOF a forward walk-off sets.
+        if (sk && state_ == State::Eof) {
+            state_ = State::Limbo; recno_ = 0;
+        }
+        return sk;
     }
     // SET DELETE ON without an active index: walk forward over the
     // raw record range until a live row appears.
@@ -738,6 +773,8 @@ util::Result<void> Table::goto_top() {
 util::Result<void> Table::goto_bottom() {
     if (!sql_execution_step())
         return util::Error{7079, 0, "SQL execution budget exceeded", ""};
+    // SAP-ACE: Found() is a seek-only flag; any non-seek movement clears it.
+    last_seek_found_ = false;
     if (auto r = commit_dirty_record(); !r) return r.error();
     // Absolute reposition: drop any read-ahead block (see goto_top).
     driver_->invalidate_read_cache();
@@ -757,14 +794,19 @@ util::Result<void> Table::goto_bottom() {
     }
     if (order_ && order_->index()) {
         auto* idx = order_->index();
-        util::Result<drivers::SeekOutcome> r = idx->seek_last();
+        const bool desc = order_->descending_traverse();
+        // DESCEND order: the walk BOTTOM is the LOWEST key, so GoBottom on
+        // a descending tag starts from the first entry, not seek_last()
+        // (SAP-ACE: GoBottom on QDESC lands on the smallest QTY).
+        util::Result<drivers::SeekOutcome> r = desc ? idx->seek_first()
+                                                    : idx->seek_last();
         if (!r) return r.error();
         if (!r.value().positioned) {
             state_ = State::Limbo; recno_ = 0; return {};
         }
         while (r.value().positioned &&
                !key_in_bottom_scope_(idx->current_key())) {
-            r = idx->prev();
+            r = desc ? idx->next() : idx->prev();
             if (!r) return r.error();
         }
         if (!r.value().positioned ||
@@ -780,7 +822,7 @@ util::Result<void> Table::goto_bottom() {
                 if (ld && !is_deleted()) {
                     return {};
                 }
-                r = idx->prev();
+                r = desc ? idx->next() : idx->prev();
                 if (!r) return r.error();
                 if (r.value().positioned &&
                     !key_in_top_scope_(idx->current_key())) {
@@ -795,7 +837,7 @@ util::Result<void> Table::goto_bottom() {
             auto ld = load_record_(r.value().recno);
             if (!ld && ld.error().code != 5000) return ld.error();
             if (ld) return {};
-            r = idx->prev();
+            r = desc ? idx->next() : idx->prev();
             if (!r) return r.error();
             if (r.value().positioned &&
                 !key_in_top_scope_(idx->current_key())) {
@@ -826,6 +868,8 @@ util::Result<void> Table::goto_bottom() {
 util::Result<void> Table::goto_record(std::uint32_t recno) {
     if (!sql_execution_step())
         return util::Error{7079, 0, "SQL execution budget exceeded", ""};
+    // SAP-ACE: Found() is a seek-only flag; any non-seek movement clears it.
+    last_seek_found_ = false;
     if (auto r = commit_dirty_record(); !r) return r.error();
     // Leaving the record ends the append key-sync window (see
     // append_pending_recno_ in table.h).
@@ -846,11 +890,11 @@ util::Result<void> Table::goto_record(std::uint32_t recno) {
     // DELETE ON) — preserve Limbo then so DBGOTO(0) doesn't
     // accidentally promote to Eof and lose the BOF half.
     if (recno == 0) {
-        if (driver_->record_count() == 0 || state_ == State::Limbo) {
-            state_ = State::Limbo; recno_ = 0; return {};
-        }
-        state_ = State::Eof;
-        recno_ = 0;
+        // SAP reference (OADS-CR-001 E12, ace32 column; DBFCDX agrees):
+        // GO 0 on a non-empty table is the same phantom position as GO
+        // past-end — BOTH BOF() and EOF() true (Limbo), recno()
+        // reporting LastRec()+1 — not an EOF-only state.
+        state_ = State::Limbo; recno_ = 0;
         return {};
     }
     if (recno > driver_->record_count()) {
@@ -976,6 +1020,8 @@ util::Result<void> Table::refresh_record_buffer() {
 util::Result<void> Table::skip(std::int32_t delta) {
     if (!sql_execution_step())
         return util::Error{7079, 0, "SQL execution budget exceeded", ""};
+    // SAP-ACE: Found() is a seek-only flag; any non-seek movement clears it.
+    last_seek_found_ = false;
     // Settle dirty buffer before cursor motion (GoCold). load_record_
     // also commits, but EOF/BOF exits never load.
     if (auto r = commit_dirty_record(); !r) return r.error();
@@ -1123,12 +1169,22 @@ util::Result<void> Table::skip(std::int32_t delta) {
         n = driver_->record_count();
     }
     if (n == 0) {
-        // Skip on empty:
-        //   delta == 0  -> preserve current state (Limbo / Bof / Eof
-        //                  per Clipper SKIP-zero "refresh, don't move").
-        //   delta > 0   -> Eof (single flag).
-        //   delta < 0   -> Bof (single flag).
-        if (delta > 0) state_ = State::Eof;
+        // OADS-CR-001 E15 is SWITCHABLE (default OFF = historical
+        // behaviour: skip+1 on empty lands Eof-only, skip-1 lands
+        // Bof-only, skip 0 preserves state). Set
+        // OPENADS_E15_SKIP_EMPTY_PHANTOM=1 in the owning process to test
+        // the SAP ace32 column: skip on empty keeps the BOF+EOF phantom
+        // for every delta. Harbour's rddads never reaches this call on an
+        // empty table (its not-positioned branch forces the single
+        // direction flag client-side, matching dbf1.c for rddtst), so the
+        // Harbour RDD layer keeps DBFCDX semantics either way — see
+        // docs/en/rddads-compat.md.
+        static const bool e15_keep_phantom = [] {
+            const char* v = std::getenv("OPENADS_E15_SKIP_EMPTY_PHANTOM");
+            return v && *v && std::strcmp(v, "0") != 0;
+        }();
+        if (e15_keep_phantom) state_ = State::Limbo;
+        else if (delta > 0) state_ = State::Eof;
         else if (delta < 0) state_ = State::Bof;
         recno_ = 0; return {};
     }
@@ -2055,15 +2111,27 @@ util::Result<void> Table::try_lock_record_excl(std::uint32_t recno) {
         return load_record_(recno);
     if (owner_ && owner_->remote_server() && recno_locks_.size() >= 4096)
         return util::Error{openads::AE_ACCESS_DENIED, 0, "remote table record-lock limit", path_};
+    // OADS-CR-001 E07 is SWITCHABLE (default OFF = historical behaviour:
+    // a successful lock reloads the record, which also refreshes stale
+    // read-ahead copies - the mtfix39 guarantee). Set
+    // OPENADS_E07_LOCK_KEEP_CURSOR=1 in the owning process to test the
+    // SAP ace32 column: locking a record other than the current one does
+    // NOT move the record pointer; only a lock of the current record
+    // reloads it (dirty-buffer flush / refresh).
+    static const bool e07_keep_cursor = [] {
+        const char* v = std::getenv("OPENADS_E07_LOCK_KEEP_CURSOR");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    const bool cur = !e07_keep_cursor || (recno == recno_);
     if (table_lock_) {
         recno_locks_.emplace(recno, LockHandle{});
-        return load_record_(recno);
+        return cur ? load_record_(recno) : util::Result<void>{};
     }
     auto h = locks_.try_lock_record_excl(driver_->file(), to_lock_type_(),
                                          locking_, recno);
     if (!h) return h.error();
     recno_locks_.emplace(recno, std::move(h).value());
-    return load_record_(recno);
+    return cur ? load_record_(recno) : util::Result<void>{};
 }
 
 util::Result<void> Table::unlock_record(std::uint32_t recno) {
@@ -2130,6 +2198,20 @@ util::Result<void> Table::lock_table_excl() {
         return h.error();
     }
     table_lock_ = std::move(h).value();
+    // OADS-CR-001 E08 is SWITCHABLE (default OFF = historical behaviour:
+    // the caller's record locks stay registered across a successful FLock
+    // and are re-asserted after UnlockTable). Set
+    // OPENADS_E08_FLOCK_RELEASES=1 in the owning process to test the SAP
+    // ace32 column: a successful FLock RELEASES the caller's own record
+    // locks outright — dbRLockList() is empty after it; the locks are NOT
+    // restored by a later UnlockTable. The OS bytes were already freed by
+    // suspend_own_record_locks_() above; drop the registrations too.
+    // (Only the FLock FAILURE path re-asserts them.)
+    static const bool e08_flock_releases = [] {
+        const char* v = std::getenv("OPENADS_E08_FLOCK_RELEASES");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    if (e08_flock_releases) recno_locks_.clear();
     return {};
 }
 
@@ -2170,6 +2252,20 @@ util::Result<void> Table::try_lock_table_excl() {
         return h.error();
     }
     table_lock_ = std::move(h).value();
+    // OADS-CR-001 E08 is SWITCHABLE (default OFF = historical behaviour:
+    // the caller's record locks stay registered across a successful FLock
+    // and are re-asserted after UnlockTable). Set
+    // OPENADS_E08_FLOCK_RELEASES=1 in the owning process to test the SAP
+    // ace32 column: a successful FLock RELEASES the caller's own record
+    // locks outright — dbRLockList() is empty after it; the locks are NOT
+    // restored by a later UnlockTable. The OS bytes were already freed by
+    // suspend_own_record_locks_() above; drop the registrations too.
+    // (Only the FLock FAILURE path re-asserts them.)
+    static const bool e08_flock_releases = [] {
+        const char* v = std::getenv("OPENADS_E08_FLOCK_RELEASES");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    if (e08_flock_releases) recno_locks_.clear();
     return {};
 }
 
@@ -2285,6 +2381,51 @@ Table::seek_key(const std::string& key, bool soft, bool last) {
     auto* idx = order_->index();
     auto r = idx->seek_key(key, soft);
     if (!r) return r.error();
+    // Descending traverse (OrdDescend / DESCEND tag) with a soft seek:
+    // the landing must be the next key in WALK direction — the largest
+    // key <= target — not the ascending successor the btree walk found
+    // (SAP reference OADS-CR-001 E02, ace32 column, and DBFCDX agree:
+    // SEEK 20 SOFT on a descending 10..1 order positions at rec 10,
+    // Found() = .F.). Map the ascending landing to its predecessor.
+    if (soft && order_->descending_traverse() &&
+        r.value().hit != drivers::SeekHit::Exact) {
+        if (r.value().positioned) {
+            // First key >= target: step back to the largest key below it.
+            auto pv = idx->prev();
+            if (!pv) return pv.error();
+            r = pv.value().positioned
+                ? drivers::SeekOutcome{drivers::SeekHit::AfterKey,
+                                       pv.value().recno, true}
+                : drivers::SeekOutcome{drivers::SeekHit::AfterEnd, 0, false};
+        } else {
+            // Above every key: the target precedes the whole order, so a
+            // soft seek lands on the FIRST record in walk direction (the
+            // btree's last entry).
+            auto lk = idx->seek_last();
+            if (!lk) return lk.error();
+            if (lk.value().positioned)
+                r = drivers::SeekOutcome{drivers::SeekHit::AfterKey,
+                                         lk.value().recno, true};
+        }
+    }
+    // SET SCOPE confines seeks to [top, bottom] (SAP-ACE / Clipper): a seek
+    // starting beyond the TOP bound begins at the first in-scope key, like
+    // goto_top(); it can never be an exact hit for the original key.
+    bool scope_forced_soft = false;
+    if (r.value().positioned && order_->scope().top.has_value() &&
+        !key_in_top_scope_(key)) {
+        if (order_->descending_traverse()) {
+            r = idx->seek_key(*order_->scope().top, /*soft=*/true);
+            while (r && r.value().positioned &&
+                   !key_in_top_scope_(idx->current_key())) {
+                r = idx->prev();
+            }
+        } else {
+            r = idx->seek_key(*order_->scope().top, /*soft=*/true);
+        }
+        if (!r) return r.error();
+        scope_forced_soft = true;
+    }
     if (!r.value().positioned) {
         // Failed seek on empty table → Limbo. Otherwise → Eof.
         state_ = (driver_->record_count() == 0) ? State::Limbo
@@ -2328,6 +2469,16 @@ Table::seek_key(const std::string& key, bool soft, bool last) {
                                        idx->key_length());
         }
     }
+    // SET SCOPE: a landing past the BOTTOM (end) bound is "not found" at
+    // Eof, even when the key exists in the raw index (SAP-ACE E03: seeking
+    // a key outside the scope must not expose out-of-scope records).
+    if (!key_in_bottom_scope_(idx->current_key())) {
+        state_ = State::Eof;
+        recno_ = 0;
+        last_seek_found_ = false;
+        return false;
+    }
+    if (scope_forced_soft) exact = false;
     // DESCEND order treats the FIRST match in walk direction as
     // the LAST entry in the equal-key group when sorted ASC. Walk
     // duplicates regardless of `last` flag.
@@ -2342,6 +2493,11 @@ Table::seek_key(const std::string& key, bool soft, bool last) {
         while (true) {
             auto step = idx->next();
             if (!step || !step.value().positioned) break;
+            if (!key_in_bottom_scope_(idx->current_key())) {
+                // The equal-key walk must stop at the scope end bound too.
+                (void)idx->prev();
+                break;
+            }
             if (!key_prefix_matches(idx->current_key(), key,
                                     idx->key_length())) {
                 // Past the equal-key run — step back one to leave
@@ -2377,6 +2533,25 @@ Table::seek_key(const std::string& key, bool soft, bool last) {
         }
         last_seek_found_ = true;
         return true;
+    }
+    // SAP-ACE / DBFCDX soft seek-LAST with no exact key: land on the LAST
+    // entry of the key group just BELOW the sought one (E05: soft+last
+    // "PUSAN" lands on the last "DAEGU", not the first "SEOUL").
+    if (last && !exact && !order_->descending_traverse()) {
+        auto back = idx->prev();
+        if (!back) return back.error();
+        if (!back.value().positioned ||
+            !key_in_bottom_scope_(idx->current_key()) ||
+            !key_in_top_scope_(idx->current_key())) {
+            state_ = State::Eof;
+            recno_ = 0;
+            last_seek_found_ = false;
+            return false;
+        }
+        auto load = load_record_(back.value().recno);
+        if (!load) return load.error();
+        last_seek_found_ = false;
+        return false;
     }
     auto load = load_record_(r.value().recno);
     if (!load) return load.error();
